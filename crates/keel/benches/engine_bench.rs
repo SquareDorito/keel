@@ -78,6 +78,8 @@ fn gen_rebalance_request(n: usize, lots_per_asset: usize) -> RebalanceRequest {
                 market_value: mv,
                 cost_basis: mv * gain_mult,
                 is_long_term: l % 2 == 0,
+                account_id: None,
+                tax_status: None,
             });
         }
         target_weights.push(equal);
@@ -87,6 +89,7 @@ fn gen_rebalance_request(n: usize, lots_per_asset: usize) -> RebalanceRequest {
         target_weights,
         tax_lots,
         incoming_cash: (n as f64) * 500.0,
+        account_incoming_cash: None,
         max_short_term_gain: Some((n as f64) * 150.0),
         max_long_term_gain: Some((n as f64) * 500.0),
         max_total_tax: None,

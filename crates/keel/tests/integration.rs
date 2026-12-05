@@ -1,13 +1,14 @@
 use keel::{
     align_prices_to_returns, analyze_market_regime, compute_twr, correlation_mst,
-    covariance_to_correlation, effective_number_of_bets, factor_exposure_regression,
-    format_iso_date, generate_portfolio_advice, hierarchical_risk_parity, historical_cvar,
-    ledoit_wolf_covariance, marginal_hedge_scanner, parse_iso_date, risk_contribution,
-    rolling_correlation_regime, static_portfolio_returns, student_t_cvar, tax_aware_rebalance,
-    AccountTaxStatus, ActionCategory, AdvisorConfig, AdvisorRequest, AllocationBand, CalendarMode,
-    CashFlowTiming, CovarianceEstimate, HoldingProfile, InstrumentType, LinkageMethod,
-    MarketRegime, MarketSentimentInput, PortfolioConstraints, PriceSeries, RebalanceRequest,
-    ReturnMatrix, ReturnType, RiskTolerance, RollingCorrelationConfig, StudentTCvarConfig, TaxLot,
+    covariance_to_correlation, effective_number_of_bets, factor_backfilled_covariance,
+    factor_exposure_regression, format_iso_date, generate_portfolio_advice,
+    hierarchical_risk_parity, historical_cvar, ledoit_wolf_covariance, marginal_hedge_scanner,
+    parse_iso_date, risk_contribution, rolling_correlation_regime, static_portfolio_returns,
+    student_t_cvar, tax_aware_rebalance, AccountCashContribution, AccountTaxStatus, ActionCategory,
+    AdvisorConfig, AdvisorRequest, AllocationBand, CalendarMode, CashFlowTiming,
+    CovarianceEstimate, HoldingProfile, InstrumentType, LinkageMethod, MarketRegime,
+    MarketSentimentInput, PortfolioConstraints, PriceSeries, RebalanceRequest, ReturnMatrix,
+    ReturnType, RiskTolerance, RollingCorrelationConfig, StudentTCvarConfig, TaxLot,
     ValuationPoint, DEFAULT_ANNUALIZATION_FACTOR,
 };
 use rand::rngs::SmallRng;
@@ -340,6 +341,8 @@ fn module9_tax_aware_rebalancer_respects_capital_gains_cap_and_cash_priority() {
                 market_value: 60_000.0,
                 cost_basis: 30_000.0, // 50% unrealized ST gain
                 is_long_term: false,
+                account_id: None,
+                tax_status: None,
             },
             TaxLot {
                 lot_id: Some("SPY-LT-GAIN".into()),
@@ -347,6 +350,8 @@ fn module9_tax_aware_rebalancer_respects_capital_gains_cap_and_cash_priority() {
                 market_value: 20_000.0,
                 cost_basis: 16_000.0, // 20% unrealized LT gain
                 is_long_term: true,
+                account_id: None,
+                tax_status: None,
             },
             TaxLot {
                 lot_id: Some("QQQ-LOSS".into()),
@@ -354,6 +359,8 @@ fn module9_tax_aware_rebalancer_respects_capital_gains_cap_and_cash_priority() {
                 market_value: 10_000.0,
                 cost_basis: 12_000.0,
                 is_long_term: false,
+                account_id: None,
+                tax_status: None,
             },
             TaxLot {
                 lot_id: Some("TLT-FLAT".into()),
@@ -361,9 +368,12 @@ fn module9_tax_aware_rebalancer_respects_capital_gains_cap_and_cash_priority() {
                 market_value: 10_000.0,
                 cost_basis: 10_000.0,
                 is_long_term: true,
+                account_id: None,
+                tax_status: None,
             },
         ],
         incoming_cash: 20_000.0,
+        account_incoming_cash: None,
         max_short_term_gain: Some(1_000.0),
         max_long_term_gain: Some(5_000.0),
         max_total_tax: None,
@@ -792,6 +802,8 @@ fn constraints_etf_only_allocation_bands_and_socp_vol_cap() {
                 market_value: 50_000.0,
                 cost_basis: 45_000.0,
                 is_long_term: true,
+                account_id: None,
+                tax_status: None,
             },
             TaxLot {
                 lot_id: Some("AAPL-LEGACY".into()),
@@ -799,6 +811,8 @@ fn constraints_etf_only_allocation_bands_and_socp_vol_cap() {
                 market_value: 6_000.0,
                 cost_basis: 4_000.0,
                 is_long_term: true,
+                account_id: None,
+                tax_status: None,
             },
             TaxLot {
                 lot_id: Some("BTC-1".into()),
@@ -806,6 +820,8 @@ fn constraints_etf_only_allocation_bands_and_socp_vol_cap() {
                 market_value: 14_000.0,
                 cost_basis: 14_000.0,
                 is_long_term: true,
+                account_id: None,
+                tax_status: None,
             },
             TaxLot {
                 lot_id: Some("TLT-1".into()),
@@ -813,9 +829,12 @@ fn constraints_etf_only_allocation_bands_and_socp_vol_cap() {
                 market_value: 10_000.0,
                 cost_basis: 10_000.0,
                 is_long_term: true,
+                account_id: None,
+                tax_status: None,
             },
         ],
         incoming_cash: 20_000.0,
+        account_incoming_cash: None,
         max_short_term_gain: None,
         max_long_term_gain: Some(10_000.0),
         max_total_tax: None,
@@ -950,4 +969,229 @@ fn constraints_etf_only_allocation_bands_and_socp_vol_cap() {
         .any(|a| a.category == ActionCategory::AllocationDrift && a.headline.contains("Crypto")));
     // LLM context must declare active policy constraints.
     assert!(advice.llm_context_markdown.contains("Policy Constraints:"));
+}
+
+#[test]
+fn multi_account_rebalance_prefers_sheltered_and_conserves_account_cash() {
+    let (returns, _) = synthetic_market_returns(260);
+    let cov = ledoit_wolf_covariance(&returns, DEFAULT_ANNUALIZATION_FACTOR).unwrap();
+
+    // Two accounts:
+    // - Taxable Brokerage: $50k heavily appreciated SPY ($20k basis) + $2k incoming cash
+    // - Roth IRA (TaxExempt): $50k SPY ($25k basis) + $0 incoming cash
+    // Target: 60% SPY, 0% QQQ, 0% BTC, 40% TLT, with $0 realized LT gains cap!
+    // Solver must sell $40k SPY inside Roth IRA ($0 tax), buy $40k TLT inside Roth IRA,
+    // and deploy $2k incoming cash in Taxable without selling taxable SPY or teleporting cash.
+    let req = RebalanceRequest {
+        target_weights: vec![0.60, 0.0, 0.0, 0.40],
+        tax_lots: vec![
+            TaxLot {
+                lot_id: Some("TAX-SPY".into()),
+                asset_index: 0,
+                market_value: 50_000.0,
+                cost_basis: 20_000.0,
+                is_long_term: true,
+                account_id: Some("taxable".into()),
+                tax_status: Some(AccountTaxStatus::Taxable),
+            },
+            TaxLot {
+                lot_id: Some("ROTH-SPY".into()),
+                asset_index: 0,
+                market_value: 50_000.0,
+                cost_basis: 25_000.0,
+                is_long_term: true,
+                account_id: Some("roth_ira".into()),
+                tax_status: Some(AccountTaxStatus::TaxExempt),
+            },
+        ],
+        incoming_cash: 0.0,
+        account_incoming_cash: Some(vec![
+            AccountCashContribution {
+                account_id: "taxable".into(),
+                cash: 2_000.0,
+                tax_status: Some(AccountTaxStatus::Taxable),
+            },
+            AccountCashContribution {
+                account_id: "roth_ira".into(),
+                cash: 0.0,
+                tax_status: Some(AccountTaxStatus::TaxExempt),
+            },
+        ]),
+        max_short_term_gain: Some(0.0),
+        max_long_term_gain: Some(0.0),
+        max_total_tax: None,
+        short_term_tax_rate: 0.35,
+        long_term_tax_rate: 0.15,
+        min_weights: None,
+        max_weights: None,
+        min_trade_dollars: 0.0,
+        instrument_types: None,
+        asset_groups: None,
+        constraints: None,
+    };
+
+    let plan = tax_aware_rebalance(&cov, &req).unwrap();
+    assert!((plan.total_portfolio_value - 102_000.0).abs() < 1e-4);
+    assert!(plan.estimated_tax.abs() < 1e-3);
+    assert!(plan.realized_long_term_gain <= 1e-2);
+    assert!((plan.optimal_weights[3] - 0.40).abs() < 1e-3);
+
+    // Check strict per-account cash conservation: sum(buys - sells) == account_incoming_cash!
+    let tax_net: f64 = plan
+        .account_trades
+        .iter()
+        .filter(|t| t.account_id == "taxable")
+        .map(|t| t.net_trade_dollars)
+        .sum();
+    let roth_net: f64 = plan
+        .account_trades
+        .iter()
+        .filter(|t| t.account_id == "roth_ira")
+        .map(|t| t.net_trade_dollars)
+        .sum();
+    assert!(
+        (tax_net - 2_000.0).abs() < 1.0,
+        "taxable cash conservation violated: {tax_net}"
+    );
+    assert!(
+        roth_net.abs() < 1.0,
+        "roth_ira cash conservation violated: {roth_net}"
+    );
+    // Roth IRA must execute the SPY sell -> TLT buy internally.
+    assert!(plan
+        .account_trades
+        .iter()
+        .any(|t| t.account_id == "roth_ira" && t.ticker == "SPY" && t.sell_dollars > 30_000.0));
+    assert!(plan
+        .account_trades
+        .iter()
+        .any(|t| t.account_id == "roth_ira" && t.ticker == "TLT" && t.buy_dollars > 30_000.0));
+}
+
+#[test]
+fn real_market_2021_2024_fixture_regime_backfill_and_risk_checks() {
+    let raw = include_str!("fixtures/real_market_2021_2024.json");
+    let series: Vec<PriceSeries> = serde_json::from_str(raw).unwrap();
+    let by_ticker = |t: &str| -> PriceSeries {
+        series
+            .iter()
+            .find(|s| s.ticker == t)
+            .unwrap_or_else(|| panic!("missing ticker {t}"))
+            .clone()
+    };
+
+    let spy = by_ticker("SPY");
+    let qqq = by_ticker("QQQ");
+    let tlt = by_ticker("TLT");
+    let gld = by_ticker("GLD");
+    let hyg = by_ticker("HYG");
+    let lqd = by_ticker("LQD");
+    let shy = by_ticker("SHY");
+    let btc = by_ticker("BTC-USD");
+
+    // 1. Calendar alignment across 252d equities (1005 days) and 365d BTC-USD (1462 days).
+    let aligned = align_prices_to_returns(
+        &[
+            spy.clone(),
+            qqq.clone(),
+            tlt.clone(),
+            gld.clone(),
+            hyg.clone(),
+            lqd.clone(),
+            shy.clone(),
+            btc.clone(),
+        ],
+        &CalendarMode::Intersection,
+        ReturnType::Simple,
+    )
+    .unwrap();
+    assert_eq!(aligned.n_obs(), 1004);
+
+    // 2. Quantized market regime on real Oct 2022 bear market vs late 2024 bull rally.
+    let oct_2022 = parse_iso_date("2022-10-14").unwrap();
+    let oct_idx = aligned
+        .dates
+        .iter()
+        .position(|&d| d >= oct_2022)
+        .expect("Oct 2022 date present");
+    let regime_oct_2022 = analyze_market_regime(&MarketSentimentInput {
+        benchmark_returns: aligned.column(0)[..=oct_idx].to_vec(),
+        risk_on_proxy_returns: Some(aligned.column(4)[..=oct_idx].to_vec()),
+        defensive_proxy_returns: Some(aligned.column(5)[..=oct_idx].to_vec()),
+        vix_levels: None,
+        universe_returns: None,
+        annualization_factor: 252.0,
+    })
+    .unwrap();
+    assert!(
+        matches!(
+            regime_oct_2022.regime,
+            MarketRegime::Cautious | MarketRegime::RiskOff
+        ),
+        "expected Oct 2022 bear market to be Cautious/RiskOff, got {:?} ({:.1})",
+        regime_oct_2022.regime,
+        regime_oct_2022.fear_greed_index
+    );
+    assert!(regime_oct_2022.benchmark_drawdown > 0.15);
+
+    let dec_2024_idx = aligned.n_obs() - 10; // mid-Dec 2024 calm bull rally
+    let regime_dec_2024 = analyze_market_regime(&MarketSentimentInput {
+        benchmark_returns: aligned.column(0)[..=dec_2024_idx].to_vec(),
+        risk_on_proxy_returns: Some(aligned.column(4)[..=dec_2024_idx].to_vec()),
+        defensive_proxy_returns: Some(aligned.column(5)[..=dec_2024_idx].to_vec()),
+        vix_levels: None,
+        universe_returns: None,
+        annualization_factor: 252.0,
+    })
+    .unwrap();
+    assert_eq!(regime_dec_2024.regime, MarketRegime::RiskOn);
+    assert!(regime_dec_2024.fear_greed_index > regime_oct_2022.fear_greed_index + 30.0);
+
+    // 3. Real 10% BTC-USD drives >20% risk share; SHY is auto-separated as Cash Sleeve.
+    let portfolio_4 = align_prices_to_returns(
+        &[spy.clone(), tlt.clone(), gld.clone(), btc.clone()],
+        &CalendarMode::Intersection,
+        ReturnType::Simple,
+    )
+    .unwrap();
+    let cov4 = ledoit_wolf_covariance(&portfolio_4, 252.0).unwrap();
+    let rc4 = risk_contribution(&cov4, &[0.55, 0.20, 0.15, 0.10]).unwrap();
+    let btc_rc = rc4
+        .contributions
+        .iter()
+        .find(|c| c.ticker == "BTC-USD")
+        .unwrap();
+    assert!(
+        btc_rc.risk_share > 0.20,
+        "expected 10% real BTC to drive >20% risk share, got {:.1}%",
+        btc_rc.risk_share * 100.0
+    );
+
+    // 4. Factor-backfilled covariance for a young ETF (QQQ truncated to last 120 days).
+    let n_q = qqq.dates.len();
+    let young_qqq = PriceSeries {
+        ticker: "QQQ_YOUNG".into(),
+        dates: qqq.dates[(n_q - 120)..].to_vec(),
+        prices: qqq.prices[(n_q - 120)..].to_vec(),
+    };
+    let backfilled = factor_backfilled_covariance(
+        &[spy.clone(), young_qqq, tlt.clone(), gld.clone()],
+        &[spy.clone(), tlt.clone(), gld.clone()],
+        ReturnType::Simple,
+        252.0,
+    )
+    .unwrap();
+    // Preserves full 1004-day horizon instead of truncating to 119 days!
+    assert_eq!(backfilled.backfilled_returns.n_obs(), 1004);
+    let q_stat = &backfilled.asset_history_stats[1];
+    assert_eq!(q_stat.observed_days, 119);
+    assert_eq!(q_stat.backfilled_days, 885);
+    assert!(q_stat.factor_r_squared > 0.70);
+    // Backfilled annualized volatility of young QQQ should sit realistically in 15%-35%.
+    let q_backfilled_vol = (backfilled.covariance.matrix[1][1] * 252.0).sqrt();
+    assert!(
+        (0.15..=0.35).contains(&q_backfilled_vol),
+        "unexpected backfilled QQQ vol: {:.3}",
+        q_backfilled_vol
+    );
 }

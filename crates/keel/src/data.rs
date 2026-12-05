@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use faer::prelude::SpSolverLstsq;
 use faer::Mat;
 use serde::{Deserialize, Serialize};
 
@@ -668,4 +669,280 @@ pub(crate) fn column_means(rows: &[Vec<f64>], n: usize) -> Vec<f64> {
         *s /= t;
     }
     sums
+}
+
+/// Per-asset history completeness and factor-backfill diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetBackfillStat {
+    pub ticker: String,
+    pub observed_days: usize,
+    pub backfilled_days: usize,
+    /// Factor regression R^2 on the observed overlap (`1.0` if no backfilling was needed).
+    pub factor_r_squared: f64,
+    /// Annualized residual idiosyncratic volatility added via Stambaugh variance correction.
+    pub residual_vol_annualized: f64,
+}
+
+/// Output of `factor_backfilled_covariance` (Stambaugh / factor-model imputation for young ETFs).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackfilledCovarianceReport {
+    /// Full-horizon Ledoit-Wolf shrunk covariance with Stambaugh idiosyncratic variance correction.
+    pub covariance: CovarianceEstimate,
+    /// Full-horizon return matrix with pre-IPO observations backfilled by factor-implied returns.
+    pub backfilled_returns: ReturnMatrix,
+    pub asset_history_stats: Vec<AssetBackfillStat>,
+}
+
+/// Estimate a full-horizon covariance matrix when some holdings (e.g., recently launched thematic ETFs)
+/// have shorter price histories than established core holdings.
+///
+/// Aligns `factor_series` (e.g., `SPY`, `QQQ`, `TLT`, `GLD`) to their long-horizon intersection,
+/// regresses each short-history asset onto the factors over its observed overlap, backfills pre-IPO
+/// dates with factor-implied returns, runs Ledoit-Wolf shrinkage, and applies the Stambaugh
+/// idiosyncratic variance correction `(T_missing / T_total) * sigma_eps^2` to the diagonal.
+pub fn factor_backfilled_covariance(
+    series: &[PriceSeries],
+    factor_series: &[PriceSeries],
+    return_type: ReturnType,
+    annualization_factor: f64,
+) -> Result<BackfilledCovarianceReport> {
+    if series.is_empty() {
+        return Err(KeelError::EmptyInput("factor_backfilled_covariance series"));
+    }
+    if factor_series.is_empty() {
+        return Err(KeelError::EmptyInput(
+            "factor_backfilled_covariance factor_series",
+        ));
+    }
+    if annualization_factor <= 0.0 || !annualization_factor.is_finite() {
+        return Err(KeelError::InvalidParameter(
+            "annualization_factor must be positive and finite".into(),
+        ));
+    }
+
+    // Build factor maps and extract their common intersection price calendar.
+    let mut factor_maps: Vec<BTreeMap<i32, f64>> = Vec::with_capacity(factor_series.len());
+    for fs in factor_series {
+        if fs.dates.len() != fs.prices.len() {
+            return Err(KeelError::DimensionMismatch {
+                expected: fs.dates.len(),
+                actual: fs.prices.len(),
+                context: "factor_series dates vs prices",
+            });
+        }
+        let mut map = BTreeMap::new();
+        for (&d, &p) in fs.dates.iter().zip(fs.prices.iter()) {
+            if !p.is_finite() || p <= 0.0 {
+                return Err(KeelError::InvalidParameter(format!(
+                    "non-positive factor price for '{}' on date {}",
+                    fs.ticker, d
+                )));
+            }
+            map.insert(d, p);
+        }
+        factor_maps.push(map);
+    }
+
+    let mut common_dates: BTreeSet<i32> = factor_maps[0].keys().copied().collect();
+    for m in &factor_maps[1..] {
+        common_dates.retain(|d| m.contains_key(d));
+    }
+    let price_dates: Vec<i32> = common_dates.into_iter().collect();
+    if price_dates.len() < 10 {
+        return Err(KeelError::InsufficientData {
+            required: 10,
+            actual: price_dates.len(),
+            context: "factor_backfilled_covariance factor calendar",
+        });
+    }
+
+    let t_long = price_dates.len() - 1;
+    let k = factor_maps.len();
+    let return_dates: Vec<i32> = price_dates[1..].to_vec();
+
+    // Compute factor return rows (T_long x K).
+    let mut factor_rows: Vec<Vec<f64>> = Vec::with_capacity(t_long);
+    for t in 1..price_dates.len() {
+        let d_prev = price_dates[t - 1];
+        let d_curr = price_dates[t];
+        let mut row = Vec::with_capacity(k);
+        for m in &factor_maps {
+            let p0 = m[&d_prev];
+            let p1 = m[&d_curr];
+            let r = match return_type {
+                ReturnType::Simple => p1 / p0 - 1.0,
+                ReturnType::Log => (p1 / p0).ln(),
+            };
+            row.push(r);
+        }
+        factor_rows.push(row);
+    }
+
+    // Complete each asset's return column over `price_dates`.
+    let n = series.len();
+    let mut tickers = Vec::with_capacity(n);
+    let mut cols: Vec<Vec<f64>> = Vec::with_capacity(n);
+    let mut var_adjustments = vec![0.0; n];
+    let mut stats = Vec::with_capacity(n);
+
+    for (asset_idx, s) in series.iter().enumerate() {
+        if s.dates.len() != s.prices.len() {
+            return Err(KeelError::DimensionMismatch {
+                expected: s.dates.len(),
+                actual: s.prices.len(),
+                context: "series dates vs prices",
+            });
+        }
+        let mut map = BTreeMap::new();
+        for (&d, &p) in s.dates.iter().zip(s.prices.iter()) {
+            if !p.is_finite() || p <= 0.0 {
+                return Err(KeelError::InvalidParameter(format!(
+                    "non-positive price for '{}' on date {}",
+                    s.ticker, d
+                )));
+            }
+            map.insert(d, p);
+        }
+        let Some(&first_date) = map.keys().next() else {
+            return Err(KeelError::EmptyInput("asset price series"));
+        };
+
+        let mut raw_col: Vec<Option<f64>> = Vec::with_capacity(t_long);
+        let mut obs_indices: Vec<usize> = Vec::new();
+        for t in 1..price_dates.len() {
+            let d_prev = price_dates[t - 1];
+            let d_curr = price_dates[t];
+            if d_prev >= first_date {
+                let p0 = *map.range(..=d_prev).next_back().unwrap().1;
+                let p1 = *map.range(..=d_curr).next_back().unwrap().1;
+                let r = match return_type {
+                    ReturnType::Simple => p1 / p0 - 1.0,
+                    ReturnType::Log => (p1 / p0).ln(),
+                };
+                raw_col.push(Some(r));
+                obs_indices.push(t - 1);
+            } else {
+                raw_col.push(None);
+            }
+        }
+
+        let observed_days = obs_indices.len();
+        let backfilled_days = t_long - observed_days;
+
+        if backfilled_days == 0 {
+            let full: Vec<f64> = raw_col.into_iter().map(|v| v.unwrap()).collect();
+            cols.push(full);
+            stats.push(AssetBackfillStat {
+                ticker: s.ticker.clone(),
+                observed_days,
+                backfilled_days: 0,
+                factor_r_squared: 1.0,
+                residual_vol_annualized: 0.0,
+            });
+        } else {
+            let min_obs = k + 5;
+            if observed_days < min_obs {
+                return Err(KeelError::InsufficientData {
+                    required: min_obs,
+                    actual: observed_days,
+                    context: "factor_backfilled_covariance asset overlap",
+                });
+            }
+
+            // Fit OLS: r_i = alpha + beta^T f on observed overlap via `faer` QR.
+            let p_cols = k + 1;
+            let design = Mat::from_fn(observed_days, p_cols, |r, c| {
+                if c == 0 {
+                    1.0
+                } else {
+                    factor_rows[obs_indices[r]][c - 1]
+                }
+            });
+            let mut rhs = Mat::from_fn(observed_days, 1, |r, _| raw_col[obs_indices[r]].unwrap());
+            let qr = design.qr();
+            qr.solve_lstsq_in_place(rhs.as_mut());
+
+            let alpha = rhs.read(0, 0);
+            let betas: Vec<f64> = (1..p_cols).map(|c| rhs.read(c, 0)).collect();
+
+            let y_mean: f64 = obs_indices
+                .iter()
+                .map(|&idx| raw_col[idx].unwrap())
+                .sum::<f64>()
+                / (observed_days as f64);
+            let mut ss_res = 0.0;
+            let mut ss_tot = 0.0;
+            for &idx in &obs_indices {
+                let yi = raw_col[idx].unwrap();
+                let mut y_hat = alpha;
+                for (j, &b) in betas.iter().enumerate() {
+                    y_hat += b * factor_rows[idx][j];
+                }
+                let res = yi - y_hat;
+                ss_res += res * res;
+                let dev = yi - y_mean;
+                ss_tot += dev * dev;
+            }
+            let r_squared = if ss_tot <= 1e-18 {
+                0.0
+            } else {
+                (1.0 - ss_res / ss_tot).clamp(0.0, 1.0)
+            };
+            let residual_var = ss_res / ((observed_days - p_cols) as f64);
+            let residual_vol_annualized =
+                residual_var.max(0.0).sqrt() * annualization_factor.sqrt();
+
+            // Stambaugh variance correction for the backfilled fraction of the horizon.
+            var_adjustments[asset_idx] = (backfilled_days as f64 / t_long as f64) * residual_var;
+
+            let mut full = Vec::with_capacity(t_long);
+            for (t_idx, maybe_r) in raw_col.into_iter().enumerate() {
+                if let Some(r) = maybe_r {
+                    full.push(r);
+                } else {
+                    let mut imp = alpha;
+                    for (j, &b) in betas.iter().enumerate() {
+                        imp += b * factor_rows[t_idx][j];
+                    }
+                    full.push(imp);
+                }
+            }
+            cols.push(full);
+            stats.push(AssetBackfillStat {
+                ticker: s.ticker.clone(),
+                observed_days,
+                backfilled_days,
+                factor_r_squared: r_squared,
+                residual_vol_annualized,
+            });
+        }
+        tickers.push(s.ticker.clone());
+    }
+
+    // Transpose columns into row-major ReturnMatrix (T_long x N).
+    let mut completed_rows = Vec::with_capacity(t_long);
+    for t_idx in 0..t_long {
+        let mut row = Vec::with_capacity(n);
+        for col in &cols {
+            row.push(col[t_idx]);
+        }
+        completed_rows.push(row);
+    }
+
+    let backfilled_returns = ReturnMatrix {
+        tickers,
+        dates: return_dates,
+        returns: completed_rows,
+    };
+
+    let mut covariance = ledoit_wolf_covariance(&backfilled_returns, annualization_factor)?;
+    for (i, &adj) in var_adjustments.iter().enumerate() {
+        covariance.matrix[i][i] += adj;
+    }
+
+    Ok(BackfilledCovarianceReport {
+        covariance,
+        backfilled_returns,
+        asset_history_stats: stats,
+    })
 }

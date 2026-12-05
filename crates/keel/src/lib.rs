@@ -31,16 +31,17 @@ pub use correlation::{
     MstNode, RollingAvgCorrelationPoint, RollingCorrelationConfig,
 };
 pub use data::{
-    align_prices_to_returns, compute_twr, covariance_to_correlation, format_iso_date,
-    ledoit_wolf_covariance, parse_iso_date, sample_covariance, static_portfolio_returns,
-    CalendarMode, CashFlowTiming, CovarianceEstimate, PriceSeries, ReturnMatrix, ReturnType,
-    TwrSeries, ValuationPoint, DEFAULT_ANNUALIZATION_FACTOR,
+    align_prices_to_returns, compute_twr, covariance_to_correlation, factor_backfilled_covariance,
+    format_iso_date, ledoit_wolf_covariance, parse_iso_date, sample_covariance,
+    static_portfolio_returns, AssetBackfillStat, BackfilledCovarianceReport, CalendarMode,
+    CashFlowTiming, CovarianceEstimate, PriceSeries, ReturnMatrix, ReturnType, TwrSeries,
+    ValuationPoint, DEFAULT_ANNUALIZATION_FACTOR,
 };
 pub use error::{KeelError, Result};
 pub use optimize::{
-    hierarchical_risk_parity, marginal_hedge_scanner, tax_aware_rebalance, AssetTrade,
-    HedgeCandidateResult, HrpResult, LinkageMethod, LotSale, RebalancePlan, RebalanceRequest,
-    TaxLot,
+    hierarchical_risk_parity, marginal_hedge_scanner, tax_aware_rebalance, AccountAssetTrade,
+    AccountCashContribution, AssetTrade, HedgeCandidateResult, HrpResult, LinkageMethod, LotSale,
+    RebalancePlan, RebalanceRequest, TaxLot,
 };
 pub use regime::{
     analyze_market_regime, MarketRegime, MarketRegimeReport, MarketSentimentInput,

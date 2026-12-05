@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use clarabel::algebra::CscMatrix;
 use clarabel::solver::{
     DefaultSettingsBuilder, DefaultSolver, IPSolver, SolverStatus, SupportedConeT,
@@ -7,6 +9,7 @@ use faer::{Mat, Side};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::advisor::AccountTaxStatus;
 use crate::constraints::{InstrumentType, PortfolioConstraints};
 use crate::correlation::mantegna_distance;
 use crate::data::{column_means, covariance_to_correlation, CovarianceEstimate, ReturnMatrix};
@@ -57,8 +60,8 @@ pub struct HedgeCandidateResult {
 
 /// Individual tax lot for Module 9: Tax-Aware Rebalancing Solver.
 ///
-/// For average-cost portfolios, pass one `TaxLot` per holding with its total `market_value`
-/// and total `cost_basis`.
+/// For average-cost portfolios (e.g., Kanso holdings), pass one `TaxLot` per account holding
+/// with its total `market_value`, `cost_basis`, `account_id`, and `tax_status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaxLot {
     /// Optional lot identifier (e.g., broker lot ID or acquisition date).
@@ -71,6 +74,22 @@ pub struct TaxLot {
     pub cost_basis: f64,
     /// `true` if held > 1 year (long-term capital gains), `false` if short-term.
     pub is_long_term: bool,
+    /// Optional account identifier (e.g., `"taxable"`, `"roth_ira"`, `"401k"`).
+    /// When multiple accounts are present, the solver enforces per-account cash conservation.
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// Account tax wrapper (`Taxable` by default; `TaxDeferred`/`TaxExempt` incur `$0` cap gains).
+    #[serde(default)]
+    pub tax_status: Option<AccountTaxStatus>,
+}
+
+/// Per-account incoming cash contribution for multi-account rebalancing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountCashContribution {
+    pub account_id: String,
+    pub cash: f64,
+    #[serde(default)]
+    pub tax_status: Option<AccountTaxStatus>,
 }
 
 /// Input specification for Module 9: Tax-Aware Rebalancing Solver.
@@ -80,8 +99,12 @@ pub struct RebalanceRequest {
     pub target_weights: Vec<f64>,
     /// Current tax lots across holdings (empty lots allowed for cash-only initial investment).
     pub tax_lots: Vec<TaxLot>,
-    /// New cash contribution (`>= 0`) to deploy before selling appreciated lots.
+    /// New cash contribution (`>= 0`) to deploy before selling appreciated lots
+    /// (used when `account_incoming_cash` is `None`).
     pub incoming_cash: f64,
+    /// Optional per-account cash contributions for multi-account rebalancing.
+    #[serde(default)]
+    pub account_incoming_cash: Option<Vec<AccountCashContribution>>,
     /// Optional hard dollar cap on net realized short-term capital gains.
     pub max_short_term_gain: Option<f64>,
     /// Optional hard dollar cap on net realized long-term capital gains.
@@ -113,14 +136,28 @@ pub struct RebalanceRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LotSale {
     pub lot_id: Option<String>,
+    pub account_id: Option<String>,
+    pub tax_status: AccountTaxStatus,
     pub asset_index: usize,
     pub ticker: String,
     pub sell_dollars: f64,
+    /// Taxable realized capital gain (`0.0` for tax-sheltered 401k / IRA accounts).
     pub realized_gain: f64,
     pub is_long_term: bool,
 }
 
-/// Per-asset trade instruction emitted by the rebalancer.
+/// Account-specific trade ticket emitted by multi-account rebalancing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountAssetTrade {
+    pub account_id: String,
+    pub tax_status: AccountTaxStatus,
+    pub ticker: String,
+    pub buy_dollars: f64,
+    pub sell_dollars: f64,
+    pub net_trade_dollars: f64,
+}
+
+/// Per-asset trade instruction emitted by the rebalancer (aggregated across accounts).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssetTrade {
     pub ticker: String,
@@ -137,6 +174,8 @@ pub struct RebalancePlan {
     pub total_portfolio_value: f64,
     pub optimal_weights: Vec<f64>,
     pub trades: Vec<AssetTrade>,
+    /// Concrete account-by-account trade tickets (respecting per-account cash conservation).
+    pub account_trades: Vec<AccountAssetTrade>,
     pub lot_sales: Vec<LotSale>,
     pub realized_short_term_gain: f64,
     pub realized_long_term_gain: f64,
@@ -693,8 +732,32 @@ pub fn tax_aware_rebalance(
         }
     }
 
-    // Aggregate current holdings per asset and validate lots.
+    // Aggregate current holdings per asset, build account table, and validate lots.
     let mut current_values = vec![0.0; n];
+    let mut account_index_map: HashMap<String, usize> = HashMap::new();
+    let mut accounts: Vec<AccountMeta> = Vec::new();
+    let mut lot_account_idx: Vec<usize> = Vec::with_capacity(req.tax_lots.len());
+
+    fn get_or_insert_account(
+        map: &mut HashMap<String, usize>,
+        accounts: &mut Vec<AccountMeta>,
+        id: &str,
+        status: AccountTaxStatus,
+    ) -> usize {
+        if let Some(&idx) = map.get(id) {
+            idx
+        } else {
+            let idx = accounts.len();
+            map.insert(id.to_string(), idx);
+            accounts.push(AccountMeta {
+                id: id.to_string(),
+                tax_status: status,
+                incoming_cash: 0.0,
+            });
+            idx
+        }
+    }
+
     for (idx, lot) in req.tax_lots.iter().enumerate() {
         if lot.asset_index >= n {
             return Err(KeelError::InvalidParameter(format!(
@@ -712,23 +775,64 @@ pub fn tax_aware_rebalance(
                 "tax_lots[{idx}].cost_basis must be non-negative"
             )));
         }
+        let acc_id = lot.account_id.as_deref().unwrap_or("default");
+        let acc_status = lot.tax_status.unwrap_or(AccountTaxStatus::Taxable);
+        let acc_idx =
+            get_or_insert_account(&mut account_index_map, &mut accounts, acc_id, acc_status);
+        lot_account_idx.push(acc_idx);
         current_values[lot.asset_index] += lot.market_value;
     }
 
+    if let Some(entries) = &req.account_incoming_cash {
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.cash < 0.0 || !entry.cash.is_finite() {
+                return Err(KeelError::InvalidParameter(format!(
+                    "account_incoming_cash[{idx}].cash must be non-negative and finite"
+                )));
+            }
+            let status = entry.tax_status.unwrap_or(AccountTaxStatus::Taxable);
+            let acc_idx = get_or_insert_account(
+                &mut account_index_map,
+                &mut accounts,
+                &entry.account_id,
+                status,
+            );
+            accounts[acc_idx].incoming_cash += entry.cash;
+        }
+    } else {
+        if accounts.is_empty() {
+            get_or_insert_account(
+                &mut account_index_map,
+                &mut accounts,
+                "default",
+                AccountTaxStatus::Taxable,
+            );
+        }
+        // Route top-level `incoming_cash` into the first taxable account (or account 0 if all sheltered).
+        let target_acc = accounts
+            .iter()
+            .position(|a| a.tax_status == AccountTaxStatus::Taxable)
+            .unwrap_or(0);
+        accounts[target_acc].incoming_cash += req.incoming_cash;
+    }
+
     let total_existing: f64 = current_values.iter().sum();
-    let total_value = total_existing + req.incoming_cash;
+    let total_incoming: f64 = accounts.iter().map(|a| a.incoming_cash).sum();
+    let total_value = total_existing + total_incoming;
     if total_value <= 1e-9 {
         return Err(KeelError::InvalidParameter(
             "total portfolio value (holdings + incoming_cash) must be positive".into(),
         ));
     }
 
-    // Pass 1: Solve full continuous QP.
+    // Pass 1: Solve full continuous QP/SOCP.
     let frozen = vec![false; n];
     let mut plan = solve_rebalance_qp(
         cov,
         req,
         &current_values,
+        &accounts,
+        &lot_account_idx,
         total_value,
         &min_w,
         &max_w,
@@ -754,6 +858,8 @@ pub fn tax_aware_rebalance(
                 cov,
                 req,
                 &current_values,
+                &accounts,
+                &lot_account_idx,
                 total_value,
                 &min_w,
                 &max_w,
@@ -767,22 +873,35 @@ pub fn tax_aware_rebalance(
     Ok(plan)
 }
 
+#[derive(Debug, Clone)]
+struct AccountMeta {
+    id: String,
+    tax_status: AccountTaxStatus,
+    incoming_cash: f64,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_rebalance_qp(
     cov: &CovarianceEstimate,
     req: &RebalanceRequest,
     current_values: &[f64],
+    accounts: &[AccountMeta],
+    lot_account_idx: &[usize],
     total_value: f64,
     min_w: &[f64],
     max_w: &[f64],
     frozen: &[bool],
 ) -> Result<RebalancePlan> {
     let n = cov.n_assets();
+    let n_acct = accounts.len();
     let m = req.tax_lots.len();
-    // Variables: [w_0..w_{n-1}, buy_frac_0..buy_frac_{n-1}, sell_lot_frac_0..sell_lot_frac_{m-1}]
-    // Expressing buys and sells as fractions of `total_value` keeps all variable scales O(1)
-    // for rock-solid interior-point conditioning in Clarabel!
-    let n_vars = 2 * n + m;
+    // Variables:
+    //   [0..n)                        -> w_i (total post-rebalance portfolio weights)
+    //   [n .. n + n_acct * n)         -> buy_{a, i} (buy fraction of total_value in account a)
+    //   [sell_offset .. sell_offset+m)-> sell_l (lot sell fraction of total_value)
+    let sell_offset = n + n_acct * n;
+    let n_vars = sell_offset + m;
+    let buy_var = |a: usize, i: usize| -> usize { n + a * n + i };
 
     // Annualize covariance for O(0.01–0.25) Hessian scaling.
     let ann = cov.annualization_factor;
@@ -812,15 +931,16 @@ fn solve_rebalance_qp(
     }
     let p_mat = CscMatrix::new(n_vars, n_vars, p_colptr, p_rowval, p_nzval);
 
-    // Pre-group lot indices by asset to avoid O(N * M) scans.
+    // Pre-group lot indices by asset and by account to avoid O(N * M) scans.
     let mut lots_by_asset: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut lots_by_account: Vec<Vec<usize>> = vec![Vec::new(); n_acct];
     for (l, lot) in req.tax_lots.iter().enumerate() {
         lots_by_asset[lot.asset_index].push(l);
+        lots_by_account[lot_account_idx[l]].push(l);
     }
 
-    // Linear objective q: -2 * Sigma_ann * w_target for w, plus tiny turnover & gain tie-breaker
-    // on buy/sell fractions so incoming cash is always preferred over wash trades and lower-gain
-    // lots are naturally sold first.
+    // Linear objective q: -2 * Sigma_ann * w_target for w, plus tiny turnover & tax tie-breaker
+    // so incoming cash & tax-sheltered 401k/IRA lots are strictly preferred over taxable gains.
     let mut q = vec![0.0; n_vars];
     for i in 0..n {
         let mut dot = 0.0;
@@ -828,27 +948,34 @@ fn solve_rebalance_qp(
             dot += sigma_ann[i][j] * req.target_weights[j];
         }
         q[i] = -2.0 * dot;
-        q[n + i] = 1e-7; // tiny buy turnover preference
+        for a in 0..n_acct {
+            q[buy_var(a, i)] = 1e-7;
+        }
     }
     for (l, lot) in req.tax_lots.iter().enumerate() {
-        let gain_ratio = if lot.market_value > 1e-12 {
-            (lot.market_value - lot.cost_basis) / lot.market_value
+        let tax_status = accounts[lot_account_idx[l]].tax_status;
+        if tax_status.is_tax_sheltered() {
+            // $0 tax inside 401k / IRA -> smaller tie-breaker than taxable gains.
+            q[sell_offset + l] = 5e-8;
         } else {
-            0.0
-        };
-        let rate = if lot.is_long_term {
-            req.long_term_tax_rate
-        } else {
-            req.short_term_tax_rate
-        };
-        // Tiny tax-aware tie-breaker (1e-6 scale so tracking error always dominates unless tied).
-        q[2 * n + l] = 1e-7 + 1e-6 * rate * gain_ratio.max(-1.0);
+            let gain_ratio = if lot.market_value > 1e-12 {
+                (lot.market_value - lot.cost_basis) / lot.market_value
+            } else {
+                0.0
+            };
+            let rate = if lot.is_long_term {
+                req.long_term_tax_rate
+            } else {
+                req.short_term_tax_rate
+            };
+            q[sell_offset + l] = 1e-7 + 1e-6 * rate * gain_ratio.max(-1.0);
+        }
     }
 
     // Build constraints A x + s = b.
     // Section 1: ZeroCone (equalities)
-    let mut a_triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(6 * n + 4 * m);
-    let mut b_vec: Vec<f64> = Vec::with_capacity(4 * n + 2 * m + 4);
+    let mut a_triplets: Vec<(usize, usize, f64)> = Vec::with_capacity((4 + 2 * n_acct) * n + 5 * m);
+    let mut b_vec: Vec<f64> = Vec::with_capacity((3 + n_acct) * n + 2 * m + n_acct + 4);
     let mut row = 0usize;
 
     // Eq 0: sum(w_i) = 1.0
@@ -858,15 +985,32 @@ fn solve_rebalance_qp(
     b_vec.push(1.0);
     row += 1;
 
-    // Eq 1..N: w_i - buy_frac_i + sum_{l in lots(i)} sell_frac_l = current_values[i] / total_value
+    // Eq 1..N: w_i - sum_a buy_{a, i} + sum_{l in lots(i)} sell_l = current_values[i] / total_value
     for (i, &cur_val) in current_values.iter().enumerate() {
         a_triplets.push((row, i, 1.0));
-        a_triplets.push((row, n + i, -1.0));
+        for a in 0..n_acct {
+            a_triplets.push((row, buy_var(a, i), -1.0));
+        }
         for &l in &lots_by_asset[i] {
-            a_triplets.push((row, 2 * n + l, 1.0));
+            a_triplets.push((row, sell_offset + l, 1.0));
         }
         b_vec.push(cur_val / total_value);
         row += 1;
+    }
+
+    // Multi-account cash conservation (for a in 0..n_acct-1; the last account is linearly implied
+    // by Eq 0 + Eq 1..N so the equality matrix stays strictly full row-rank).
+    if n_acct >= 2 {
+        for (a, acc) in accounts.iter().enumerate().take(n_acct - 1) {
+            for i in 0..n {
+                a_triplets.push((row, buy_var(a, i), 1.0));
+            }
+            for &l in &lots_by_account[a] {
+                a_triplets.push((row, sell_offset + l, -1.0));
+            }
+            b_vec.push(acc.incoming_cash / total_value);
+            row += 1;
+        }
     }
 
     // Frozen assets & policy buy/sell compliance restrictions (e.g., ETF-only buys, restricted tickers).
@@ -889,13 +1033,15 @@ fn solve_rebalance_qp(
             .unwrap_or(false);
 
         if frozen[i] || policy_no_buy {
-            a_triplets.push((row, n + i, 1.0));
-            b_vec.push(0.0);
-            row += 1;
+            for a in 0..n_acct {
+                a_triplets.push((row, buy_var(a, i), 1.0));
+                b_vec.push(0.0);
+                row += 1;
+            }
         }
         if frozen[i] || policy_no_sell {
             for &l in &lots_by_asset[i] {
-                a_triplets.push((row, 2 * n + l, 1.0));
+                a_triplets.push((row, sell_offset + l, 1.0));
                 b_vec.push(0.0);
                 row += 1;
             }
@@ -943,14 +1089,12 @@ fn solve_rebalance_qp(
             if idxs.is_empty() {
                 continue;
             }
-            // -sum(w_i) <= -min_weight
             for &i in &idxs {
                 a_triplets.push((row, i, -1.0));
             }
             b_vec.push(-band.min_weight);
             row += 1;
 
-            // sum(w_i) <= max_weight
             for &i in &idxs {
                 a_triplets.push((row, i, 1.0));
             }
@@ -959,31 +1103,36 @@ fn solve_rebalance_qp(
         }
     }
 
-    // Buy non-negativity: -buy_frac_i <= 0
-    for i in 0..n {
-        a_triplets.push((row, n + i, -1.0));
-        b_vec.push(0.0);
-        row += 1;
+    // Buy non-negativity: -buy_{a, i} <= 0
+    for a in 0..n_acct {
+        for i in 0..n {
+            a_triplets.push((row, buy_var(a, i), -1.0));
+            b_vec.push(0.0);
+            row += 1;
+        }
     }
 
-    // Lot sell bounds: 0 <= sell_frac_l <= lot.market_value / total_value
+    // Lot sell bounds: 0 <= sell_l <= lot.market_value / total_value
     for (l, lot) in req.tax_lots.iter().enumerate() {
-        a_triplets.push((row, 2 * n + l, -1.0));
+        a_triplets.push((row, sell_offset + l, -1.0));
         b_vec.push(0.0);
         row += 1;
 
-        a_triplets.push((row, 2 * n + l, 1.0));
+        a_triplets.push((row, sell_offset + l, 1.0));
         b_vec.push(lot.market_value / total_value);
         row += 1;
     }
 
-    // Optional short-term realized gain cap (scaled by total_value).
+    // Optional short-term realized gain cap (taxable accounts only!).
     if let Some(max_st) = req.max_short_term_gain {
         let mut has_st = false;
         for (l, lot) in req.tax_lots.iter().enumerate() {
-            if !lot.is_long_term && lot.market_value > 1e-12 {
+            if !accounts[lot_account_idx[l]].tax_status.is_tax_sheltered()
+                && !lot.is_long_term
+                && lot.market_value > 1e-12
+            {
                 let gain_ratio = (lot.market_value - lot.cost_basis) / lot.market_value;
-                a_triplets.push((row, 2 * n + l, gain_ratio));
+                a_triplets.push((row, sell_offset + l, gain_ratio));
                 has_st = true;
             }
         }
@@ -993,13 +1142,16 @@ fn solve_rebalance_qp(
         }
     }
 
-    // Optional long-term realized gain cap (scaled by total_value).
+    // Optional long-term realized gain cap (taxable accounts only!).
     if let Some(max_lt) = req.max_long_term_gain {
         let mut has_lt = false;
         for (l, lot) in req.tax_lots.iter().enumerate() {
-            if lot.is_long_term && lot.market_value > 1e-12 {
+            if !accounts[lot_account_idx[l]].tax_status.is_tax_sheltered()
+                && lot.is_long_term
+                && lot.market_value > 1e-12
+            {
                 let gain_ratio = (lot.market_value - lot.cost_basis) / lot.market_value;
-                a_triplets.push((row, 2 * n + l, gain_ratio));
+                a_triplets.push((row, sell_offset + l, gain_ratio));
                 has_lt = true;
             }
         }
@@ -1009,18 +1161,20 @@ fn solve_rebalance_qp(
         }
     }
 
-    // Optional total tax bill cap (scaled by total_value).
+    // Optional total tax bill cap (taxable accounts only!).
     if let Some(max_tax) = req.max_total_tax {
         let mut has_any = false;
         for (l, lot) in req.tax_lots.iter().enumerate() {
-            if lot.market_value > 1e-12 {
+            if !accounts[lot_account_idx[l]].tax_status.is_tax_sheltered()
+                && lot.market_value > 1e-12
+            {
                 let gain_ratio = (lot.market_value - lot.cost_basis) / lot.market_value;
                 let rate = if lot.is_long_term {
                     req.long_term_tax_rate
                 } else {
                     req.short_term_tax_rate
                 };
-                a_triplets.push((row, 2 * n + l, rate * gain_ratio));
+                a_triplets.push((row, sell_offset + l, rate * gain_ratio));
                 has_any = true;
             }
         }
@@ -1056,10 +1210,8 @@ fn solve_rebalance_qp(
             }
         };
         let l_mat = chol.compute_l();
-        // Cone row 0: s_0 = max_vol
         b_vec.push(max_vol);
         row += 1;
-        // Cone rows 1..=n: (-L^T w)_k + s_{1+k} = 0  ==>  s_{1+k} = (L^T w)_k
         for k in 0..n {
             for j in k..n {
                 let l_jk = l_mat.read(j, k);
@@ -1099,22 +1251,34 @@ fn solve_rebalance_qp(
     let x = &solver.solution.x;
     let optimal_weights: Vec<f64> = x[0..n].to_vec();
 
-    // Extract lot sales and realized gains.
+    // Extract lot sales and taxable realized gains (sheltered accounts incur $0 taxable gain).
     let mut lot_sales = Vec::new();
     let mut realized_st = 0.0;
     let mut realized_lt = 0.0;
+    let mut acct_asset_sells = vec![vec![0.0; n]; n_acct];
     for (l, lot) in req.tax_lots.iter().enumerate() {
-        let sell_dollars = (x[2 * n + l] * total_value).max(0.0);
+        let sell_dollars = (x[sell_offset + l] * total_value).max(0.0);
+        let acc_idx = lot_account_idx[l];
+        let acc = &accounts[acc_idx];
+        acct_asset_sells[acc_idx][lot.asset_index] += sell_dollars;
         if sell_dollars > 1e-4 && lot.market_value > 1e-12 {
-            let gain_ratio = (lot.market_value - lot.cost_basis) / lot.market_value;
-            let realized_gain = sell_dollars * gain_ratio;
-            if lot.is_long_term {
-                realized_lt += realized_gain;
+            let realized_gain = if acc.tax_status.is_tax_sheltered() {
+                0.0
             } else {
-                realized_st += realized_gain;
+                let gain_ratio = (lot.market_value - lot.cost_basis) / lot.market_value;
+                sell_dollars * gain_ratio
+            };
+            if !acc.tax_status.is_tax_sheltered() {
+                if lot.is_long_term {
+                    realized_lt += realized_gain;
+                } else {
+                    realized_st += realized_gain;
+                }
             }
             lot_sales.push(LotSale {
                 lot_id: lot.lot_id.clone(),
+                account_id: lot.account_id.clone().or_else(|| Some(acc.id.clone())),
+                tax_status: acc.tax_status,
                 asset_index: lot.asset_index,
                 ticker: cov.tickers[lot.asset_index].clone(),
                 sell_dollars,
@@ -1124,10 +1288,29 @@ fn solve_rebalance_qp(
         }
     }
 
+    // Extract concrete account-by-account trade tickets.
+    let mut account_trades = Vec::new();
+    for (a, acc) in accounts.iter().enumerate() {
+        for i in 0..n {
+            let buy_dollars = (x[buy_var(a, i)] * total_value).max(0.0);
+            let sell_dollars = acct_asset_sells[a][i];
+            if buy_dollars > 1e-2 || sell_dollars > 1e-2 {
+                account_trades.push(AccountAssetTrade {
+                    account_id: acc.id.clone(),
+                    tax_status: acc.tax_status,
+                    ticker: cov.tickers[i].clone(),
+                    buy_dollars,
+                    sell_dollars,
+                    net_trade_dollars: buy_dollars - sell_dollars,
+                });
+            }
+        }
+    }
+
     let estimated_tax =
         realized_st * req.short_term_tax_rate + realized_lt * req.long_term_tax_rate;
 
-    // Extract per-asset net trades.
+    // Extract per-asset net trades (aggregated across accounts).
     let mut trades = Vec::with_capacity(n);
     for i in 0..n {
         let current_weight = current_values[i] / total_value;
@@ -1154,6 +1337,7 @@ fn solve_rebalance_qp(
         total_portfolio_value: total_value,
         optimal_weights,
         trades,
+        account_trades,
         lot_sales,
         realized_short_term_gain: realized_st,
         realized_long_term_gain: realized_lt,

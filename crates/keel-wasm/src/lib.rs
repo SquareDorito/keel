@@ -60,6 +60,32 @@ pub fn ledoit_wolf_covariance(
     to_js(&out)
 }
 
+/// Estimate full-horizon factor-backfilled covariance (Stambaugh adjustment) when some
+/// holdings have shorter price histories than established core holdings.
+#[wasm_bindgen]
+pub fn factor_backfilled_covariance(
+    series: JsValue,
+    factor_series: JsValue,
+    return_type: JsValue,
+    annualization_factor: f64,
+) -> Result<JsValue, JsValue> {
+    let series: Vec<PriceSeries> = from_js(series)?;
+    let factor_series: Vec<PriceSeries> = from_js(factor_series)?;
+    let return_type: ReturnType = if return_type.is_undefined() || return_type.is_null() {
+        ReturnType::Simple
+    } else {
+        from_js(return_type)?
+    };
+    let out = keel::factor_backfilled_covariance(
+        &series,
+        &factor_series,
+        return_type,
+        annualization_factor,
+    )
+    .map_err(map_err)?;
+    to_js(&out)
+}
+
 /// Module 1: Rolling correlation, drift ranking, and benchmark downside correlation.
 #[wasm_bindgen]
 pub fn rolling_correlation_regime(
