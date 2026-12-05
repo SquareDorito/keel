@@ -32,6 +32,10 @@ Standard investment trackers show dollar allocations, which mask true risk—a 1
 8. **Marginal Hedge Scanner** (`marginal_hedge_scanner`) — Ranks candidate diversifiers by variance reduction per dollar added and Sharpe ratio delta.
 9. **Tax-Aware Rebalancing Solver** (`tax_aware_rebalance`) — Pure-Rust `clarabel` interior-point QP minimizing tracking error subject to ST/LT capital gains caps, total tax caps, incoming cash priority, per-lot or average-cost basis, and minimum trade size suppression.
 
+### Pillar D: Quantized Market Sentiment & Advisory Reasoning (`keel::regime`, `keel::advisor`)
+10. **Quantized Market Sentiment & Regime Engine** (`analyze_market_regime`) — Combines realized volatility term ratio (+ optional VIX percentile), multi-horizon trend/momentum vs. 200d SMA, credit/risk-appetite spread (`HYG/LQD` or `IWM/TLT`), cross-asset correlation stress z-score, and internal breadth/drawdown into a `-100..+100` quant sentiment score (`0–100` Fear & Greed gauge) and `RiskOn`/`Neutral`/`Cautious`/`RiskOff` regime.
+11. **Portfolio Consolidation & Reasoning Engine** (`generate_portfolio_advice`) — Automatically separates cash/T-bill reserves (`SGOV`/`SHV`) from the risky sleeve, identifies fee-vs-tax fund consolidation opportunities across taxable and 401k/IRA wrappers, estimates contribution-only ("no-sell") rebalance horizons, flags tax-location mismatches, and outputs a compact, grounded Markdown brief ready for downstream LLM Q&A.
+
 ## Development & Verification
 
 ```bash

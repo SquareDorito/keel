@@ -1,12 +1,13 @@
 use keel::{
-    align_prices_to_returns, compute_twr, correlation_mst, covariance_to_correlation,
-    effective_number_of_bets, factor_exposure_regression, format_iso_date,
-    hierarchical_risk_parity, historical_cvar, ledoit_wolf_covariance, marginal_hedge_scanner,
-    parse_iso_date, risk_contribution, rolling_correlation_regime, static_portfolio_returns,
-    student_t_cvar, tax_aware_rebalance, CalendarMode, CashFlowTiming, CovarianceEstimate,
-    LinkageMethod, PriceSeries, RebalanceRequest, ReturnMatrix, ReturnType,
-    RollingCorrelationConfig, StudentTCvarConfig, TaxLot, ValuationPoint,
-    DEFAULT_ANNUALIZATION_FACTOR,
+    align_prices_to_returns, analyze_market_regime, compute_twr, correlation_mst,
+    covariance_to_correlation, effective_number_of_bets, factor_exposure_regression,
+    format_iso_date, generate_portfolio_advice, hierarchical_risk_parity, historical_cvar,
+    ledoit_wolf_covariance, marginal_hedge_scanner, parse_iso_date, risk_contribution,
+    rolling_correlation_regime, static_portfolio_returns, student_t_cvar, tax_aware_rebalance,
+    AccountTaxStatus, ActionCategory, AdvisorConfig, AdvisorRequest, CalendarMode, CashFlowTiming,
+    CovarianceEstimate, HoldingProfile, LinkageMethod, MarketRegime, MarketSentimentInput,
+    PriceSeries, RebalanceRequest, ReturnMatrix, ReturnType, RollingCorrelationConfig,
+    StudentTCvarConfig, TaxLot, ValuationPoint, DEFAULT_ANNUALIZATION_FACTOR,
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -534,4 +535,204 @@ fn parity_incremental_rolling_ols_matches_qr() {
             (inc.idiosyncratic_vol_annualized - qr_ref.idiosyncratic_vol_annualized).abs() < 1e-9
         );
     }
+}
+
+#[test]
+fn module10_market_regime_distinguishes_risk_on_vs_risk_off() {
+    let mut rng = SmallRng::seed_from_u64(5150);
+    let t = 260;
+
+    // 1. Calm steady bull market with tight credit spreads.
+    let mut bull_bench = Vec::with_capacity(t);
+    let mut bull_hyg = Vec::with_capacity(t);
+    let mut bull_lqd = Vec::with_capacity(t);
+    for _ in 0..t {
+        let z: f64 = rng.sample(StandardNormal);
+        bull_bench.push(0.0008 + 0.006 * z);
+        bull_hyg.push(0.0005 + 0.003 * z);
+        bull_lqd.push(0.0001 + 0.002 * z);
+    }
+    let risk_on = analyze_market_regime(&MarketSentimentInput {
+        benchmark_returns: bull_bench,
+        risk_on_proxy_returns: Some(bull_hyg),
+        defensive_proxy_returns: Some(bull_lqd),
+        vix_levels: Some(vec![13.5; t]),
+        universe_returns: None,
+        annualization_factor: 252.0,
+    })
+    .unwrap();
+    assert_eq!(risk_on.regime, MarketRegime::RiskOn);
+    assert!(risk_on.fear_greed_index > 60.0);
+    assert!(risk_on.defensive_tilt_strength < 0.2);
+
+    // 2. Late-window crash: high vol expansion, downtrend, credit widening, elevated VIX.
+    let mut bear_bench = Vec::with_capacity(t);
+    let mut bear_hyg = Vec::with_capacity(t);
+    let mut bear_lqd = Vec::with_capacity(t);
+    let mut bear_vix = Vec::with_capacity(t);
+    for day in 0..t {
+        let z: f64 = rng.sample(StandardNormal);
+        if day < t - 40 {
+            bear_bench.push(0.0004 + 0.008 * z);
+            bear_hyg.push(0.0002 + 0.004 * z);
+            bear_lqd.push(0.0001 + 0.003 * z);
+            bear_vix.push(15.0 + (day % 5) as f64 * 0.4);
+        } else {
+            bear_bench.push(-0.0055 + 0.025 * z);
+            bear_hyg.push(-0.0045 + 0.015 * z);
+            bear_lqd.push(0.0012 + 0.004 * z);
+            bear_vix.push(36.0);
+        }
+    }
+    let risk_off = analyze_market_regime(&MarketSentimentInput {
+        benchmark_returns: bear_bench,
+        risk_on_proxy_returns: Some(bear_hyg),
+        defensive_proxy_returns: Some(bear_lqd),
+        vix_levels: Some(bear_vix),
+        universe_returns: None,
+        annualization_factor: 252.0,
+    })
+    .unwrap();
+    assert_eq!(risk_off.regime, MarketRegime::RiskOff);
+    assert!(risk_off.fear_greed_index < 30.0);
+    assert!(risk_off.defensive_tilt_strength > 0.6);
+    assert!(risk_off.benchmark_drawdown > 0.10);
+}
+
+#[test]
+fn module11_advisor_separates_cash_sleeve_and_finds_tax_free_consolidation() {
+    let mut rng = SmallRng::seed_from_u64(8080);
+    let t = 252;
+    let mut rows = Vec::with_capacity(t);
+    let mut cand_rows = Vec::with_capacity(t);
+    for _ in 0..t {
+        let mkt: f64 = 0.0004 + 0.010 * rng.sample::<f64, _>(StandardNormal);
+        let qqq_noise: f64 = 0.003 * rng.sample::<f64, _>(StandardNormal);
+        let hack_noise: f64 = 0.002 * rng.sample::<f64, _>(StandardNormal);
+        let btc_noise: f64 = 0.040 * rng.sample::<f64, _>(StandardNormal);
+        let sgov: f64 = 0.00018 + 0.0001 * rng.sample::<f64, _>(StandardNormal);
+        let tlt: f64 = 0.0001 - 0.35 * mkt + 0.006 * rng.sample::<f64, _>(StandardNormal);
+
+        let voo = mkt;
+        let qqqm = 1.2 * mkt + qqq_noise;
+        let hack = 1.2 * mkt + qqq_noise + hack_noise; // ~0.98 correlated with QQQM, higher ER
+        let btc = 1.5 * mkt + btc_noise;
+        rows.push(vec![voo, qqqm, hack, btc, sgov]);
+        cand_rows.push(vec![tlt]);
+    }
+
+    let returns = ReturnMatrix {
+        tickers: vec![
+            "VOO".into(),
+            "QQQM".into(),
+            "HACK".into(),
+            "BTC".into(),
+            "SGOV".into(),
+        ],
+        dates: (0..t as i32).collect(),
+        returns: rows,
+    };
+    let candidates = ReturnMatrix {
+        tickers: vec!["TLT".into()],
+        dates: (0..t as i32).collect(),
+        returns: cand_rows,
+    };
+
+    let holdings = vec![
+        HoldingProfile {
+            ticker: "VOO".into(),
+            account_id: "taxable".into(),
+            account_name: "Fidelity Brokerage".into(),
+            tax_status: AccountTaxStatus::Taxable,
+            market_value: 50_000.0,
+            cost_basis: 40_000.0,
+            expense_ratio: 0.0003,
+            dividend_yield: 0.013,
+            is_cash_equivalent: false,
+        },
+        HoldingProfile {
+            ticker: "QQQM".into(),
+            account_id: "ira".into(),
+            account_name: "Roth IRA".into(),
+            tax_status: AccountTaxStatus::TaxExempt,
+            market_value: 25_000.0,
+            cost_basis: 20_000.0,
+            expense_ratio: 0.0015,
+            dividend_yield: 0.006,
+            is_cash_equivalent: false,
+        },
+        HoldingProfile {
+            ticker: "HACK".into(),
+            account_id: "ira".into(),
+            account_name: "Roth IRA".into(),
+            tax_status: AccountTaxStatus::TaxExempt,
+            market_value: 15_000.0,
+            cost_basis: 12_000.0,
+            expense_ratio: 0.0060,
+            dividend_yield: 0.002,
+            is_cash_equivalent: false,
+        },
+        HoldingProfile {
+            ticker: "BTC".into(),
+            account_id: "crypto".into(),
+            account_name: "Coinbase".into(),
+            tax_status: AccountTaxStatus::Taxable,
+            market_value: 10_000.0,
+            cost_basis: 6_000.0,
+            expense_ratio: 0.0,
+            dividend_yield: 0.0,
+            is_cash_equivalent: false,
+        },
+        // Deliberately leave `is_cash_equivalent = false` to verify low-vol auto-detection!
+        HoldingProfile {
+            ticker: "SGOV".into(),
+            account_id: "taxable".into(),
+            account_name: "Fidelity Brokerage".into(),
+            tax_status: AccountTaxStatus::Taxable,
+            market_value: 20_000.0,
+            cost_basis: 20_000.0,
+            expense_ratio: 0.0009,
+            dividend_yield: 0.045,
+            is_cash_equivalent: false,
+        },
+    ];
+
+    let report = generate_portfolio_advice(&AdvisorRequest {
+        holdings,
+        returns,
+        candidate_hedges: Some(candidates),
+        market_regime: None,
+        config: AdvisorConfig {
+            monthly_contribution: 2_500.0,
+            ..AdvisorConfig::default()
+        },
+    })
+    .unwrap();
+
+    // 1. SGOV must be auto-separated into the Cash Sleeve so HRP doesn't dump 99% into SGOV.
+    assert_eq!(report.cash_sleeve_tickers, vec!["SGOV"]);
+    assert!((report.cash_sleeve_value - 20_000.0).abs() < 1e-6);
+    assert!(!report.risky_sleeve_tickers.contains(&"SGOV".to_string()));
+    assert_eq!(report.risky_sleeve_tickers.len(), 4);
+
+    // 2. HACK -> QQQM (or VOO) inside Roth IRA must be flagged with $0 estimated tax.
+    let hack_cons = report
+        .consolidations
+        .iter()
+        .find(|c| c.from_ticker == "HACK")
+        .expect("expected HACK consolidation opportunity");
+    assert_eq!(hack_cons.estimated_tax_cost, 0.0);
+    assert!(hack_cons.annual_fee_savings > 50.0);
+    assert_eq!(hack_cons.tax_payback_years, 0.0);
+
+    // 3. BTC high-risk concentration and TLT top hedge must be detected.
+    assert!(report
+        .actions
+        .iter()
+        .any(|a| a.category == ActionCategory::TrimRisk && a.headline.contains("BTC")));
+    assert_eq!(report.top_hedges[0].ticker, "TLT");
+    assert!(report.cash_flow_rebalance.is_some());
+    assert!(report
+        .llm_context_markdown
+        .contains("Keel Quantitative Portfolio Brief"));
 }

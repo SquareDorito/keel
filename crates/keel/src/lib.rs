@@ -10,12 +10,19 @@
 //! - [`optimize`]: Hierarchical Risk Parity (HRP), Marginal Hedge Scanner, and Tax-Aware
 //!   Rebalancing Solver (`clarabel` QP).
 
+pub mod advisor;
 pub mod correlation;
 pub mod data;
 pub mod error;
 pub mod optimize;
+pub mod regime;
 pub mod risk;
 
+pub use advisor::{
+    generate_portfolio_advice, AccountTaxStatus, ActionCategory, ActionPriority, AdvisorConfig,
+    AdvisorRequest, AdvisoryAction, CashFlowRebalanceSummary, ConsolidationOpportunity,
+    ContributionAllocation, HoldingProfile, PortfolioAdvisoryReport,
+};
 pub use correlation::{
     correlation_mst, effective_number_of_bets, mantegna_distance, rolling_correlation_regime,
     CorrelationDrift, CorrelationMst, CorrelationRegimeReport, EffectiveBetsReport, MstEdge,
@@ -32,6 +39,10 @@ pub use optimize::{
     hierarchical_risk_parity, marginal_hedge_scanner, tax_aware_rebalance, AssetTrade,
     HedgeCandidateResult, HrpResult, LinkageMethod, LotSale, RebalancePlan, RebalanceRequest,
     TaxLot,
+};
+pub use regime::{
+    analyze_market_regime, MarketRegime, MarketRegimeReport, MarketSentimentInput,
+    SentimentFactorSignal,
 };
 pub use risk::{
     factor_exposure_regression, historical_cvar, risk_contribution, student_t_cvar,

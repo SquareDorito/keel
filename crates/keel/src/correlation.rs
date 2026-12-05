@@ -324,10 +324,10 @@ pub fn rolling_correlation_regime(
 
     // Rolling average pairwise correlation via chunked incremental O(N^2) sliding windows.
     let w = config.short_window;
-    let total_steps = t - w + 1;
 
     #[cfg(feature = "parallel")]
     let rolling_avg_correlation: Vec<RollingAvgCorrelationPoint> = {
+        let total_steps = t - w + 1;
         let n_threads = rayon::current_num_threads().max(1);
         // Only split across threads when each chunk covers more than 2x the window setup cost.
         if total_steps >= 2 * w * 2 && n_threads > 1 {

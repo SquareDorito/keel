@@ -17,6 +17,10 @@ pub const DEFAULT_FACTOR_PROXIES: &[&str] = &["SPY", "IWM", "VLUE", "MTUM", "TLT
 /// Curated diversifier universe for the Marginal Hedge Scanner.
 pub const DEFAULT_HEDGE_UNIVERSE: &[&str] = &["TLT", "TIP", "GLD", "DBC", "DBMF", "VXUS"];
 
+/// Curated liquid ETF proxies for quantized market sentiment & regime tracking
+/// (Benchmark, High-Yield Credit, IG Credit, Long Treasuries, Small Caps, Gold).
+pub const DEFAULT_REGIME_PROXIES: &[&str] = &["SPY", "HYG", "LQD", "TLT", "IWM", "GLD"];
+
 #[derive(Debug, Error)]
 pub enum DataError {
     #[error("HTTP request failed for {ticker}: {message}")]

@@ -1,6 +1,7 @@
 use keel::{
-    CalendarMode, CashFlowTiming, CovarianceEstimate, LinkageMethod, PriceSeries, RebalanceRequest,
-    ReturnMatrix, ReturnType, RollingCorrelationConfig, StudentTCvarConfig, ValuationPoint,
+    AdvisorRequest, CalendarMode, CashFlowTiming, CovarianceEstimate, LinkageMethod,
+    MarketSentimentInput, PriceSeries, RebalanceRequest, ReturnMatrix, ReturnType,
+    RollingCorrelationConfig, StudentTCvarConfig, ValuationPoint,
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -206,6 +207,24 @@ pub fn tax_aware_rebalance(cov: JsValue, request: JsValue) -> Result<JsValue, Js
     let cov: CovarianceEstimate = from_js(cov)?;
     let request: RebalanceRequest = from_js(request)?;
     let out = keel::tax_aware_rebalance(&cov, &request).map_err(map_err)?;
+    to_js(&out)
+}
+
+/// Module 10: Quantized Market Sentiment & Regime Engine (vol ratio, trend, credit spreads,
+/// correlation stress, and breadth).
+#[wasm_bindgen]
+pub fn analyze_market_regime(input: JsValue) -> Result<JsValue, JsValue> {
+    let input: MarketSentimentInput = from_js(input)?;
+    let out = keel::analyze_market_regime(&input).map_err(map_err)?;
+    to_js(&out)
+}
+
+/// Module 11: Deterministic Portfolio Advisory, Fee-vs-Tax Consolidation, Risky-Sleeve
+/// Diagnostics, and LLM-ready Reasoning Brief.
+#[wasm_bindgen]
+pub fn generate_portfolio_advice(request: JsValue) -> Result<JsValue, JsValue> {
+    let request: AdvisorRequest = from_js(request)?;
+    let out = keel::generate_portfolio_advice(&request).map_err(map_err)?;
     to_js(&out)
 }
 
