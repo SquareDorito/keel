@@ -11,6 +11,7 @@
 //!   Rebalancing Solver (`clarabel` QP).
 
 pub mod advisor;
+pub mod constraints;
 pub mod correlation;
 pub mod data;
 pub mod error;
@@ -23,6 +24,7 @@ pub use advisor::{
     AdvisorRequest, AdvisoryAction, CashFlowRebalanceSummary, ConsolidationOpportunity,
     ContributionAllocation, HoldingProfile, PortfolioAdvisoryReport,
 };
+pub use constraints::{AllocationBand, InstrumentType, PortfolioConstraints, RiskTolerance};
 pub use correlation::{
     correlation_mst, effective_number_of_bets, mantegna_distance, rolling_correlation_regime,
     CorrelationDrift, CorrelationMst, CorrelationRegimeReport, EffectiveBetsReport, MstEdge,

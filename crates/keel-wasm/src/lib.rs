@@ -1,9 +1,9 @@
 use keel::{
-    AdvisorRequest, CalendarMode, CashFlowTiming, CovarianceEstimate, LinkageMethod,
-    MarketSentimentInput, PriceSeries, RebalanceRequest, ReturnMatrix, ReturnType,
+    AdvisorRequest, CalendarMode, CashFlowTiming, CorrelationMst, CovarianceEstimate, HrpResult,
+    LinkageMethod, MarketSentimentInput, PriceSeries, RebalanceRequest, ReturnMatrix, ReturnType,
     RollingCorrelationConfig, StudentTCvarConfig, ValuationPoint,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
@@ -228,15 +228,31 @@ pub fn generate_portfolio_advice(request: JsValue) -> Result<JsValue, JsValue> {
     to_js(&out)
 }
 
-/// Stateful WASM handle keeping aligned returns, Ledoit-Wolf covariance, and correlation
-/// in WASM linear memory so interactive "what-if" weight sliders only pass a `Float64Array`
-/// across the JS<->WASM boundary with zero re-serialization or covariance recomputation.
+/// Serializable snapshot of a `WasmPortfolioSession` suitable for persisting in
+/// browser `IndexedDB` / `localStorage` or a backend database across page reloads.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionSnapshot {
+    returns: ReturnMatrix,
+    cov: CovarianceEstimate,
+    corr: Vec<Vec<f64>>,
+    mean_returns: Vec<f64>,
+    mst_cache: Option<CorrelationMst>,
+    hrp_single_cache: Option<HrpResult>,
+    hrp_ward_cache: Option<HrpResult>,
+}
+
+/// Stateful WASM handle keeping aligned returns, Ledoit-Wolf covariance, correlation,
+/// and lazily memoized MST/HRP outputs in WASM linear memory so interactive "what-if"
+/// weight sliders only pass a `Float64Array` across the JS<->WASM boundary.
 #[wasm_bindgen]
 pub struct WasmPortfolioSession {
     returns: ReturnMatrix,
     cov: CovarianceEstimate,
     corr: Vec<Vec<f64>>,
     mean_returns: Vec<f64>,
+    mst_cache: Option<CorrelationMst>,
+    hrp_single_cache: Option<HrpResult>,
+    hrp_ward_cache: Option<HrpResult>,
 }
 
 #[wasm_bindgen]
@@ -266,7 +282,40 @@ impl WasmPortfolioSession {
             cov,
             corr,
             mean_returns,
+            mst_cache: None,
+            hrp_single_cache: None,
+            hrp_ward_cache: None,
         })
+    }
+
+    /// Rehydrate a previously exported session snapshot (e.g., from `IndexedDB` / `localStorage`)
+    /// without recomputing Ledoit-Wolf covariance, correlation, MST, or HRP.
+    pub fn from_snapshot_json(json: &str) -> Result<WasmPortfolioSession, JsValue> {
+        let snap: SessionSnapshot =
+            serde_json::from_str(json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(Self {
+            returns: snap.returns,
+            cov: snap.cov,
+            corr: snap.corr,
+            mean_returns: snap.mean_returns,
+            mst_cache: snap.mst_cache,
+            hrp_single_cache: snap.hrp_single_cache,
+            hrp_ward_cache: snap.hrp_ward_cache,
+        })
+    }
+
+    /// Export the current session + memoized analytics as JSON for client-side cache persistence.
+    pub fn export_snapshot_json(&self) -> Result<String, JsValue> {
+        let snap = SessionSnapshot {
+            returns: self.returns.clone(),
+            cov: self.cov.clone(),
+            corr: self.corr.clone(),
+            mean_returns: self.mean_returns.clone(),
+            mst_cache: self.mst_cache.clone(),
+            hrp_single_cache: self.hrp_single_cache.clone(),
+            hrp_ward_cache: self.hrp_ward_cache.clone(),
+        };
+        serde_json::to_string(&snap).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Instant what-if risk contribution accepting a JS `Float64Array` of weights.
@@ -281,10 +330,13 @@ impl WasmPortfolioSession {
         to_js(&out)
     }
 
-    /// Correlation MST computed directly from cached correlation matrix.
-    pub fn correlation_mst(&self) -> Result<JsValue, JsValue> {
-        let out = keel::correlation_mst(&self.returns.tickers, &self.corr).map_err(map_err)?;
-        to_js(&out)
+    /// Correlation MST lazily memoized inside WASM memory.
+    pub fn correlation_mst(&mut self) -> Result<JsValue, JsValue> {
+        if self.mst_cache.is_none() {
+            let mst = keel::correlation_mst(&self.returns.tickers, &self.corr).map_err(map_err)?;
+            self.mst_cache = Some(mst);
+        }
+        to_js(self.mst_cache.as_ref().unwrap())
     }
 
     /// Instant what-if Historical Simulation CVaR accepting a JS `Float64Array` of weights.
@@ -306,15 +358,21 @@ impl WasmPortfolioSession {
         to_js(&out)
     }
 
-    /// HRP target allocation computed from cached Ledoit-Wolf covariance.
-    pub fn hierarchical_risk_parity(&self, linkage: JsValue) -> Result<JsValue, JsValue> {
+    /// HRP target allocation lazily memoized per linkage method inside WASM memory.
+    pub fn hierarchical_risk_parity(&mut self, linkage: JsValue) -> Result<JsValue, JsValue> {
         let linkage: LinkageMethod = if linkage.is_undefined() || linkage.is_null() {
             LinkageMethod::Single
         } else {
             from_js(linkage)?
         };
-        let out = keel::hierarchical_risk_parity(&self.cov, linkage).map_err(map_err)?;
-        to_js(&out)
+        let slot = match linkage {
+            LinkageMethod::Single => &mut self.hrp_single_cache,
+            LinkageMethod::Ward => &mut self.hrp_ward_cache,
+        };
+        if slot.is_none() {
+            *slot = Some(keel::hierarchical_risk_parity(&self.cov, linkage).map_err(map_err)?);
+        }
+        to_js(slot.as_ref().unwrap())
     }
 
     /// Tax-aware rebalancing solved directly against cached Ledoit-Wolf covariance.

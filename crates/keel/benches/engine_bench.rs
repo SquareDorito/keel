@@ -95,6 +95,9 @@ fn gen_rebalance_request(n: usize, lots_per_asset: usize) -> RebalanceRequest {
         min_weights: None,
         max_weights: None,
         min_trade_dollars: 100.0,
+        instrument_types: None,
+        asset_groups: None,
+        constraints: None,
     }
 }
 

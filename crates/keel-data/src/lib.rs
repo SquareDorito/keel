@@ -84,18 +84,27 @@ impl FileCache {
 
     /// Return cached `PriceSeries` if present and fresher than `ttl`.
     pub fn get(&self, ticker: &str) -> Result<Option<PriceSeries>> {
+        let Some((series, age_secs)) = self.get_with_age(ticker)? else {
+            return Ok(None);
+        };
+        if age_secs <= self.ttl.as_secs() {
+            Ok(Some(series))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Return cached `PriceSeries` regardless of TTL expiration alongside its age in seconds
+    /// (useful for stale-while-revalidate or offline fallback when upstream APIs rate-limit).
+    pub fn get_with_age(&self, ticker: &str) -> Result<Option<(PriceSeries, u64)>> {
         let path = self.path_for(ticker);
         if !path.exists() {
             return Ok(None);
         }
         let raw = fs::read_to_string(&path)?;
         let cached: CachedSeries = serde_json::from_str(&raw)?;
-        let now = unix_now_secs();
-        if now.saturating_sub(cached.fetched_unix_secs) <= self.ttl.as_secs() {
-            Ok(Some(cached.series))
-        } else {
-            Ok(None)
-        }
+        let age = unix_now_secs().saturating_sub(cached.fetched_unix_secs);
+        Ok(Some((cached.series, age)))
     }
 
     /// Save a `PriceSeries` into the local cache.
@@ -124,21 +133,61 @@ pub fn fetch_price_series(
     yahoo_range: &str,
     cache: Option<&FileCache>,
 ) -> Result<PriceSeries> {
+    fetch_price_series_with_fallback(ticker, provider, yahoo_range, cache, true)
+}
+
+/// Fetch daily adjusted-close history for `ticker`, optionally falling back to stale cached
+/// data if the upstream market data provider fails or rate-limits.
+pub fn fetch_price_series_with_fallback(
+    ticker: &str,
+    provider: Provider,
+    yahoo_range: &str,
+    cache: Option<&FileCache>,
+    stale_fallback: bool,
+) -> Result<PriceSeries> {
     if let Some(c) = cache {
         if let Some(hit) = c.get(ticker)? {
             return Ok(hit);
         }
     }
 
-    let series = match provider {
-        Provider::YahooFinance => fetch_yahoo(ticker, yahoo_range)?,
-        Provider::Stooq => fetch_stooq(ticker)?,
+    let fetched = match provider {
+        Provider::YahooFinance => fetch_yahoo(ticker, yahoo_range),
+        Provider::Stooq => fetch_stooq(ticker),
     };
 
-    if let Some(c) = cache {
-        c.put(&series)?;
+    match fetched {
+        Ok(series) => {
+            if let Some(c) = cache {
+                c.put(&series)?;
+            }
+            Ok(series)
+        }
+        Err(err) => {
+            if stale_fallback {
+                if let Some(c) = cache {
+                    if let Some((stale, _)) = c.get_with_age(ticker)? {
+                        return Ok(stale);
+                    }
+                }
+            }
+            Err(err)
+        }
     }
-    Ok(series)
+}
+
+/// Batch-fetch multiple tickers through `cache` (serving fresh cache hits immediately).
+pub fn fetch_many_cached(
+    tickers: &[&str],
+    provider: Provider,
+    yahoo_range: &str,
+    cache: Option<&FileCache>,
+    stale_fallback: bool,
+) -> Result<Vec<PriceSeries>> {
+    tickers
+        .iter()
+        .map(|&t| fetch_price_series_with_fallback(t, provider, yahoo_range, cache, stale_fallback))
+        .collect()
 }
 
 fn fetch_yahoo(ticker: &str, range: &str) -> Result<PriceSeries> {

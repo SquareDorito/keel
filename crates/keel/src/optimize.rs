@@ -2,11 +2,12 @@ use clarabel::algebra::CscMatrix;
 use clarabel::solver::{
     DefaultSettingsBuilder, DefaultSolver, IPSolver, SolverStatus, SupportedConeT,
 };
-use faer::Mat;
+use faer::{Mat, Side};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::constraints::{InstrumentType, PortfolioConstraints};
 use crate::correlation::mantegna_distance;
 use crate::data::{column_means, covariance_to_correlation, CovarianceEstimate, ReturnMatrix};
 use crate::error::{KeelError, Result};
@@ -97,6 +98,15 @@ pub struct RebalanceRequest {
     pub max_weights: Option<Vec<f64>>,
     /// Minimum dollar trade size; proposed trades smaller than this are suppressed via a polish pass.
     pub min_trade_dollars: f64,
+    /// Optional per-asset instrument types aligned with `cov.tickers` (defaults to `Etf`).
+    #[serde(default)]
+    pub instrument_types: Option<Vec<InstrumentType>>,
+    /// Optional per-asset group/asset-class labels aligned with `cov.tickers` (for `allocation_bands`).
+    #[serde(default)]
+    pub asset_groups: Option<Vec<String>>,
+    /// Optional compliance, risk-tolerance (SOCP vol cap), and allocation-band constraints.
+    #[serde(default)]
+    pub constraints: Option<PortfolioConstraints>,
 }
 
 /// Lot-level sell instruction emitted by the rebalancer.
@@ -133,6 +143,8 @@ pub struct RebalancePlan {
     pub estimated_tax: f64,
     /// Annualized ex-ante tracking error `sqrt((w - w_target)^T Sigma (w - w_target) * ann)`.
     pub tracking_error_annualized: f64,
+    /// Annualized ex-ante volatility of the post-rebalance portfolio `sqrt(w^T Sigma w * ann)`.
+    pub portfolio_vol_annualized: f64,
     pub solver_status: String,
 }
 
@@ -629,7 +641,7 @@ pub fn tax_aware_rebalance(
         }
         None => vec![0.0; n],
     };
-    let max_w = match &req.max_weights {
+    let mut max_w = match &req.max_weights {
         Some(v) => {
             if v.len() != n {
                 return Err(KeelError::DimensionMismatch {
@@ -642,6 +654,44 @@ pub fn tax_aware_rebalance(
         }
         None => vec![1.0; n],
     };
+
+    if let Some(inst) = &req.instrument_types {
+        if inst.len() != n {
+            return Err(KeelError::DimensionMismatch {
+                expected: n,
+                actual: inst.len(),
+                context: "RebalanceRequest.instrument_types",
+            });
+        }
+    }
+    if let Some(groups) = &req.asset_groups {
+        if groups.len() != n {
+            return Err(KeelError::DimensionMismatch {
+                expected: n,
+                actual: groups.len(),
+                context: "RebalanceRequest.asset_groups",
+            });
+        }
+    }
+    if let Some(c) = &req.constraints {
+        if let Some(cap) = c.max_single_asset_weight {
+            if cap <= 0.0 || !cap.is_finite() {
+                return Err(KeelError::InvalidParameter(
+                    "constraints.max_single_asset_weight must be positive".into(),
+                ));
+            }
+            for w_cap in &mut max_w {
+                *w_cap = w_cap.min(cap);
+            }
+        }
+        if let Some(vol_cap) = c.effective_max_vol() {
+            if vol_cap <= 0.0 || !vol_cap.is_finite() {
+                return Err(KeelError::InvalidParameter(
+                    "constraints max_portfolio_vol_annualized must be positive".into(),
+                ));
+            }
+        }
+    }
 
     // Aggregate current holdings per asset and validate lots.
     let mut current_values = vec![0.0; n];
@@ -819,12 +869,31 @@ fn solve_rebalance_qp(
         row += 1;
     }
 
-    // Optional frozen assets: buy_frac_i = 0 and sell_frac_l = 0 for frozen assets.
-    for (i, &is_frozen) in frozen.iter().enumerate() {
-        if is_frozen {
+    // Frozen assets & policy buy/sell compliance restrictions (e.g., ETF-only buys, restricted tickers).
+    for i in 0..n {
+        let ticker = &cov.tickers[i];
+        let inst_type = req
+            .instrument_types
+            .as_ref()
+            .map(|v| v[i])
+            .unwrap_or(InstrumentType::Etf);
+        let policy_no_buy = req
+            .constraints
+            .as_ref()
+            .map(|c| !c.can_buy(ticker, inst_type))
+            .unwrap_or(false);
+        let policy_no_sell = req
+            .constraints
+            .as_ref()
+            .map(|c| !c.can_sell(ticker))
+            .unwrap_or(false);
+
+        if frozen[i] || policy_no_buy {
             a_triplets.push((row, n + i, 1.0));
             b_vec.push(0.0);
             row += 1;
+        }
+        if frozen[i] || policy_no_sell {
             for &l in &lots_by_asset[i] {
                 a_triplets.push((row, 2 * n + l, 1.0));
                 b_vec.push(0.0);
@@ -837,13 +906,57 @@ fn solve_rebalance_qp(
     // Section 2: NonnegativeCone (inequalities A x <= b)
     // Weight lower & upper bounds: -w_i <= -min_w[i], w_i <= max_w[i]
     for i in 0..n {
+        let cur_w = current_values[i] / total_value;
+        let policy_no_sell = req
+            .constraints
+            .as_ref()
+            .map(|c| !c.can_sell(&cov.tickers[i]))
+            .unwrap_or(false);
+        let eff_max = if frozen[i] || policy_no_sell {
+            max_w[i].max(cur_w)
+        } else {
+            max_w[i]
+        };
+        let eff_min = if frozen[i] {
+            min_w[i].min(cur_w)
+        } else {
+            min_w[i]
+        };
         a_triplets.push((row, i, -1.0));
-        b_vec.push(-min_w[i]);
+        b_vec.push(-eff_min);
         row += 1;
 
         a_triplets.push((row, i, 1.0));
-        b_vec.push(max_w[i]);
+        b_vec.push(eff_max);
         row += 1;
+    }
+
+    // Group / asset-class allocation bands: min_weight <= sum_{i in group} w_i <= max_weight.
+    if let (Some(c), Some(groups)) = (&req.constraints, &req.asset_groups) {
+        for band in &c.allocation_bands {
+            let idxs: Vec<usize> = groups
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| g.eq_ignore_ascii_case(&band.group))
+                .map(|(i, _)| i)
+                .collect();
+            if idxs.is_empty() {
+                continue;
+            }
+            // -sum(w_i) <= -min_weight
+            for &i in &idxs {
+                a_triplets.push((row, i, -1.0));
+            }
+            b_vec.push(-band.min_weight);
+            row += 1;
+
+            // sum(w_i) <= max_weight
+            for &i in &idxs {
+                a_triplets.push((row, i, 1.0));
+            }
+            b_vec.push(band.max_weight);
+            row += 1;
+        }
     }
 
     // Buy non-negativity: -buy_frac_i <= 0
@@ -918,11 +1031,49 @@ fn solve_rebalance_qp(
     }
 
     let n_ineq = row - n_eq;
-    let a_mat = triplets_to_csc(row, n_vars, &a_triplets);
-    let cones = vec![
+
+    // Section 3 (optional): Second-Order Cone for hard annualized volatility ceiling
+    // ||L^T w||_2 <= max_vol  <==>  [max_vol; L^T w] in SecondOrderConeT(n + 1).
+    let mut cones = vec![
         SupportedConeT::ZeroConeT(n_eq),
         SupportedConeT::NonnegativeConeT(n_ineq),
     ];
+    if let Some(max_vol) = req.constraints.as_ref().and_then(|c| c.effective_max_vol()) {
+        let mut s_mat = Mat::from_fn(n, n, |r, c| sigma_ann[r][c]);
+        let chol = match s_mat.cholesky(Side::Lower) {
+            Ok(c) => c,
+            Err(_) => {
+                for i in 0..n {
+                    let diag = s_mat.read(i, i);
+                    s_mat.write(i, i, diag + 1e-12);
+                }
+                s_mat.cholesky(Side::Lower).map_err(|_| {
+                    KeelError::NumericalError(
+                        "annualized covariance matrix is not positive definite for SOCP vol cap"
+                            .into(),
+                    )
+                })?
+            }
+        };
+        let l_mat = chol.compute_l();
+        // Cone row 0: s_0 = max_vol
+        b_vec.push(max_vol);
+        row += 1;
+        // Cone rows 1..=n: (-L^T w)_k + s_{1+k} = 0  ==>  s_{1+k} = (L^T w)_k
+        for k in 0..n {
+            for j in k..n {
+                let l_jk = l_mat.read(j, k);
+                if l_jk.abs() > 0.0 {
+                    a_triplets.push((row, j, -l_jk));
+                }
+            }
+            b_vec.push(0.0);
+            row += 1;
+        }
+        cones.push(SupportedConeT::SecondOrderConeT(n + 1));
+    }
+
+    let a_mat = triplets_to_csc(row, n_vars, &a_triplets);
 
     let settings = DefaultSettingsBuilder::default()
         .verbose(false)
@@ -990,13 +1141,14 @@ fn solve_rebalance_qp(
         });
     }
 
-    // Tracking error: sqrt((w - w_target)^T Sigma_ann (w - w_target)).
+    // Tracking error & realized portfolio volatility.
     let diff: Vec<f64> = optimal_weights
         .iter()
         .zip(req.target_weights.iter())
         .map(|(w, wt)| w - wt)
         .collect();
     let tracking_error_annualized = quadratic_form(&sigma_ann, &diff).max(0.0).sqrt();
+    let portfolio_vol_annualized = quadratic_form(&sigma_ann, &optimal_weights).max(0.0).sqrt();
 
     Ok(RebalancePlan {
         total_portfolio_value: total_value,
@@ -1007,6 +1159,7 @@ fn solve_rebalance_qp(
         realized_long_term_gain: realized_lt,
         estimated_tax,
         tracking_error_annualized,
+        portfolio_vol_annualized,
         solver_status: format!("{status:?}"),
     })
 }

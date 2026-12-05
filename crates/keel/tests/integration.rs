@@ -4,10 +4,11 @@ use keel::{
     format_iso_date, generate_portfolio_advice, hierarchical_risk_parity, historical_cvar,
     ledoit_wolf_covariance, marginal_hedge_scanner, parse_iso_date, risk_contribution,
     rolling_correlation_regime, static_portfolio_returns, student_t_cvar, tax_aware_rebalance,
-    AccountTaxStatus, ActionCategory, AdvisorConfig, AdvisorRequest, CalendarMode, CashFlowTiming,
-    CovarianceEstimate, HoldingProfile, LinkageMethod, MarketRegime, MarketSentimentInput,
-    PriceSeries, RebalanceRequest, ReturnMatrix, ReturnType, RollingCorrelationConfig,
-    StudentTCvarConfig, TaxLot, ValuationPoint, DEFAULT_ANNUALIZATION_FACTOR,
+    AccountTaxStatus, ActionCategory, AdvisorConfig, AdvisorRequest, AllocationBand, CalendarMode,
+    CashFlowTiming, CovarianceEstimate, HoldingProfile, InstrumentType, LinkageMethod,
+    MarketRegime, MarketSentimentInput, PortfolioConstraints, PriceSeries, RebalanceRequest,
+    ReturnMatrix, ReturnType, RiskTolerance, RollingCorrelationConfig, StudentTCvarConfig, TaxLot,
+    ValuationPoint, DEFAULT_ANNUALIZATION_FACTOR,
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -371,6 +372,9 @@ fn module9_tax_aware_rebalancer_respects_capital_gains_cap_and_cash_priority() {
         min_weights: None,
         max_weights: None,
         min_trade_dollars: 100.0,
+        instrument_types: None,
+        asset_groups: None,
+        constraints: None,
     };
 
     let plan = tax_aware_rebalance(&cov, &req).unwrap();
@@ -649,6 +653,8 @@ fn module11_advisor_separates_cash_sleeve_and_finds_tax_free_consolidation() {
             expense_ratio: 0.0003,
             dividend_yield: 0.013,
             is_cash_equivalent: false,
+            instrument_type: InstrumentType::Etf,
+            asset_class: "US Equities".into(),
         },
         HoldingProfile {
             ticker: "QQQM".into(),
@@ -660,6 +666,8 @@ fn module11_advisor_separates_cash_sleeve_and_finds_tax_free_consolidation() {
             expense_ratio: 0.0015,
             dividend_yield: 0.006,
             is_cash_equivalent: false,
+            instrument_type: InstrumentType::Etf,
+            asset_class: "US Equities".into(),
         },
         HoldingProfile {
             ticker: "HACK".into(),
@@ -671,6 +679,8 @@ fn module11_advisor_separates_cash_sleeve_and_finds_tax_free_consolidation() {
             expense_ratio: 0.0060,
             dividend_yield: 0.002,
             is_cash_equivalent: false,
+            instrument_type: InstrumentType::Etf,
+            asset_class: "US Equities".into(),
         },
         HoldingProfile {
             ticker: "BTC".into(),
@@ -682,6 +692,8 @@ fn module11_advisor_separates_cash_sleeve_and_finds_tax_free_consolidation() {
             expense_ratio: 0.0,
             dividend_yield: 0.0,
             is_cash_equivalent: false,
+            instrument_type: InstrumentType::Crypto,
+            asset_class: "Crypto".into(),
         },
         // Deliberately leave `is_cash_equivalent = false` to verify low-vol auto-detection!
         HoldingProfile {
@@ -694,6 +706,8 @@ fn module11_advisor_separates_cash_sleeve_and_finds_tax_free_consolidation() {
             expense_ratio: 0.0009,
             dividend_yield: 0.045,
             is_cash_equivalent: false,
+            instrument_type: InstrumentType::Etf,
+            asset_class: "Cash".into(),
         },
     ];
 
@@ -702,6 +716,7 @@ fn module11_advisor_separates_cash_sleeve_and_finds_tax_free_consolidation() {
         returns,
         candidate_hedges: Some(candidates),
         market_regime: None,
+        constraints: None,
         config: AdvisorConfig {
             monthly_contribution: 2_500.0,
             ..AdvisorConfig::default()
@@ -735,4 +750,204 @@ fn module11_advisor_separates_cash_sleeve_and_finds_tax_free_consolidation() {
     assert!(report
         .llm_context_markdown
         .contains("Keel Quantitative Portfolio Brief"));
+}
+
+#[test]
+fn constraints_etf_only_allocation_bands_and_socp_vol_cap() {
+    // 4 assets: SPY (ETF, US Eq), AAPL (IndividualStock, US Eq), BTC (Crypto), TLT (ETF, Bonds)
+    let (mut returns, _) = synthetic_market_returns(300);
+    returns.tickers = vec!["SPY".into(), "AAPL".into(), "BTC".into(), "TLT".into()];
+    let cov = ledoit_wolf_covariance(&returns, DEFAULT_ANNUALIZATION_FACTOR).unwrap();
+
+    let mut policy = PortfolioConstraints::etf_only(RiskTolerance::Moderate); // max vol 13%
+    policy.allocation_bands = vec![
+        AllocationBand {
+            group: "US Equities".into(),
+            min_weight: 0.35,
+            max_weight: 0.65,
+            target_weight: Some(0.50),
+        },
+        AllocationBand {
+            group: "Bonds".into(),
+            min_weight: 0.25,
+            max_weight: 0.55,
+            target_weight: Some(0.40),
+        },
+        AllocationBand {
+            group: "Crypto".into(),
+            min_weight: 0.0,
+            max_weight: 0.05,
+            target_weight: Some(0.03),
+        },
+    ];
+
+    // AAPL is deliberately underweight vs target (5% vs 30% target) to prove the solver
+    // NEVER buys a single stock under ETF-only policy, even with $20k incoming cash!
+    let req = RebalanceRequest {
+        target_weights: vec![0.35, 0.30, 0.15, 0.20],
+        tax_lots: vec![
+            TaxLot {
+                lot_id: Some("SPY-1".into()),
+                asset_index: 0,
+                market_value: 50_000.0,
+                cost_basis: 45_000.0,
+                is_long_term: true,
+            },
+            TaxLot {
+                lot_id: Some("AAPL-LEGACY".into()),
+                asset_index: 1,
+                market_value: 6_000.0,
+                cost_basis: 4_000.0,
+                is_long_term: true,
+            },
+            TaxLot {
+                lot_id: Some("BTC-1".into()),
+                asset_index: 2,
+                market_value: 14_000.0,
+                cost_basis: 14_000.0,
+                is_long_term: true,
+            },
+            TaxLot {
+                lot_id: Some("TLT-1".into()),
+                asset_index: 3,
+                market_value: 10_000.0,
+                cost_basis: 10_000.0,
+                is_long_term: true,
+            },
+        ],
+        incoming_cash: 20_000.0,
+        max_short_term_gain: None,
+        max_long_term_gain: Some(10_000.0),
+        max_total_tax: None,
+        short_term_tax_rate: 0.35,
+        long_term_tax_rate: 0.15,
+        min_weights: None,
+        max_weights: None,
+        min_trade_dollars: 0.0,
+        instrument_types: Some(vec![
+            InstrumentType::Etf,
+            InstrumentType::IndividualStock,
+            InstrumentType::Crypto,
+            InstrumentType::Etf,
+        ]),
+        asset_groups: Some(vec![
+            "US Equities".into(),
+            "US Equities".into(),
+            "Crypto".into(),
+            "Bonds".into(),
+        ]),
+        constraints: Some(policy.clone()),
+    };
+
+    let plan = tax_aware_rebalance(&cov, &req).unwrap();
+    // 1. AAPL (IndividualStock) and BTC (Crypto) must NEVER have positive buy trades.
+    let aapl_trade = plan.trades.iter().find(|t| t.ticker == "AAPL").unwrap();
+    let btc_trade = plan.trades.iter().find(|t| t.ticker == "BTC").unwrap();
+    assert!(
+        aapl_trade.trade_dollars <= 1e-2,
+        "ETF-only policy violated: bought ${} of AAPL",
+        aapl_trade.trade_dollars
+    );
+    assert!(
+        btc_trade.trade_dollars <= 1e-2,
+        "ETF-only policy violated: bought ${} of BTC",
+        btc_trade.trade_dollars
+    );
+
+    // 2. Asset-class allocation bands must hold.
+    let us_eq_w = plan.optimal_weights[0] + plan.optimal_weights[1];
+    let crypto_w = plan.optimal_weights[2];
+    let bonds_w = plan.optimal_weights[3];
+    assert!((0.35 - 1e-4..=0.65 + 1e-4).contains(&us_eq_w));
+    assert!((0.25 - 1e-4..=0.55 + 1e-4).contains(&bonds_w));
+    assert!(crypto_w <= 0.05 + 1e-4);
+
+    // 3. Hard SOCP volatility cap (Moderate = 13.0%) must hold!
+    assert!(
+        plan.portfolio_vol_annualized <= 0.13 + 1e-4,
+        "SOCP vol cap violated: {:.4}",
+        plan.portfolio_vol_annualized
+    );
+
+    // 4. Advisor respects ETF-only in contribution plan & flags allocation drift / vol policy.
+    let advice = generate_portfolio_advice(&AdvisorRequest {
+        holdings: vec![
+            HoldingProfile {
+                ticker: "SPY".into(),
+                account_id: "tax".into(),
+                account_name: "Brokerage".into(),
+                tax_status: AccountTaxStatus::Taxable,
+                market_value: 50_000.0,
+                cost_basis: 45_000.0,
+                expense_ratio: 0.0009,
+                dividend_yield: 0.013,
+                is_cash_equivalent: false,
+                instrument_type: InstrumentType::Etf,
+                asset_class: "US Equities".into(),
+            },
+            HoldingProfile {
+                ticker: "AAPL".into(),
+                account_id: "ira".into(),
+                account_name: "Roth IRA".into(),
+                tax_status: AccountTaxStatus::TaxExempt,
+                market_value: 6_000.0,
+                cost_basis: 4_000.0,
+                expense_ratio: 0.0,
+                dividend_yield: 0.005,
+                is_cash_equivalent: false,
+                instrument_type: InstrumentType::IndividualStock,
+                asset_class: "US Equities".into(),
+            },
+            HoldingProfile {
+                ticker: "BTC".into(),
+                account_id: "crypto".into(),
+                account_name: "Coinbase".into(),
+                tax_status: AccountTaxStatus::Taxable,
+                market_value: 14_000.0,
+                cost_basis: 14_000.0,
+                expense_ratio: 0.0,
+                dividend_yield: 0.0,
+                is_cash_equivalent: false,
+                instrument_type: InstrumentType::Crypto,
+                asset_class: "Crypto".into(),
+            },
+            HoldingProfile {
+                ticker: "TLT".into(),
+                account_id: "ira".into(),
+                account_name: "Roth IRA".into(),
+                tax_status: AccountTaxStatus::TaxExempt,
+                market_value: 10_000.0,
+                cost_basis: 10_000.0,
+                expense_ratio: 0.0015,
+                dividend_yield: 0.041,
+                is_cash_equivalent: false,
+                instrument_type: InstrumentType::Etf,
+                asset_class: "Bonds".into(),
+            },
+        ],
+        returns,
+        candidate_hedges: None,
+        market_regime: None,
+        constraints: Some(policy),
+        config: AdvisorConfig::default(),
+    })
+    .unwrap();
+
+    // Contribution plan must NEVER route new cash into AAPL or BTC.
+    let cf = advice.cash_flow_rebalance.as_ref().unwrap();
+    assert!(cf
+        .next_contribution_plan
+        .iter()
+        .all(|a| a.ticker != "AAPL" && a.ticker != "BTC"));
+    // Allocation drift actions must flag Bonds underweight and Crypto overweight.
+    assert!(advice
+        .actions
+        .iter()
+        .any(|a| a.category == ActionCategory::AllocationDrift && a.headline.contains("Bonds")));
+    assert!(advice
+        .actions
+        .iter()
+        .any(|a| a.category == ActionCategory::AllocationDrift && a.headline.contains("Crypto")));
+    // LLM context must declare active policy constraints.
+    assert!(advice.llm_context_markdown.contains("Policy Constraints:"));
 }

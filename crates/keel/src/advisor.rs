@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::constraints::{InstrumentType, PortfolioConstraints};
 use crate::correlation::{effective_number_of_bets, EffectiveBetsReport};
 use crate::data::{
     covariance_to_correlation, ledoit_wolf_covariance, static_portfolio_returns, ReturnMatrix,
@@ -55,6 +56,12 @@ pub struct HoldingProfile {
     /// Explicit cash/T-bill flag (e.g., `SGOV`, `SHV`, `BIL`, money market).
     /// Holdings with annualized realized volatility `< 2.5%` are also auto-classified as cash sleeve.
     pub is_cash_equivalent: bool,
+    /// Security type used for compliance rules (e.g., ETF-only buys, single-stock hold-only).
+    #[serde(default)]
+    pub instrument_type: InstrumentType,
+    /// Asset-class / sleeve label (e.g., `"US Equities"`, `"International Equities"`, `"Bonds"`, `"Crypto"`).
+    #[serde(default)]
+    pub asset_class: String,
 }
 
 /// Configuration for the Layer 2/3 Deterministic Reasoning & Consolidation Engine.
@@ -98,6 +105,9 @@ pub struct AdvisorRequest {
     pub candidate_hedges: Option<ReturnMatrix>,
     /// Optional quantized market sentiment report from Module 10 (`analyze_market_regime`).
     pub market_regime: Option<MarketRegimeReport>,
+    /// Optional compliance, risk-tolerance, and asset-class allocation-band constraints.
+    #[serde(default)]
+    pub constraints: Option<PortfolioConstraints>,
     pub config: AdvisorConfig,
 }
 
@@ -119,6 +129,7 @@ pub enum ActionCategory {
     AddHedge,
     TaxLocation,
     CashFlowRebalance,
+    AllocationDrift,
     RegimeAlert,
 }
 
@@ -261,6 +272,8 @@ pub fn generate_portfolio_advice(req: &AdvisorRequest) -> Result<PortfolioAdviso
     let mut cash_tickers: Vec<String> = Vec::new();
     let mut risky_value_by_ticker: HashMap<String, f64> = HashMap::new();
     let mut ticker_er: HashMap<String, f64> = HashMap::new();
+    let mut ticker_inst: HashMap<String, InstrumentType> = HashMap::new();
+    let mut group_values: HashMap<String, f64> = HashMap::new();
 
     for h in &req.holdings {
         if h.market_value < 0.0 || !h.market_value.is_finite() {
@@ -275,6 +288,14 @@ pub fn generate_portfolio_advice(req: &AdvisorRequest) -> Result<PortfolioAdviso
             .entry(h.ticker.clone())
             .and_modify(|er| *er = er.min(h.expense_ratio.max(0.0)))
             .or_insert(h.expense_ratio.max(0.0));
+        ticker_inst
+            .entry(h.ticker.clone())
+            .or_insert(h.instrument_type);
+        if !h.asset_class.is_empty() {
+            *group_values
+                .entry(h.asset_class.to_ascii_lowercase())
+                .or_insert(0.0) += h.market_value;
+        }
 
         let is_low_vol_cash = ticker_to_col
             .get(h.ticker.as_str())
@@ -446,10 +467,37 @@ pub fn generate_portfolio_advice(req: &AdvisorRequest) -> Result<PortfolioAdviso
             if h.market_value < 250.0 {
                 continue;
             }
-            // Find the best lower-cost (or equal-cost larger core) replacement with rho >= threshold.
+            // Skip holdings marked no-sell under policy constraints.
+            if req
+                .constraints
+                .as_ref()
+                .map(|c| !c.can_sell(&h.ticker))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let from_buy_restricted = req
+                .constraints
+                .as_ref()
+                .map(|c| !c.can_buy(&h.ticker, h.instrument_type))
+                .unwrap_or(false);
+            // Find the best buy-permitted replacement with rho >= threshold.
             let mut best_target: Option<(usize, f64, f64, f64)> = None; // (idx_to, rho, te_ann, fee_diff)
             for (idx_to, target_ticker) in risky_sleeve_tickers.iter().enumerate() {
                 if idx_to == idx_from {
+                    continue;
+                }
+                let target_inst = ticker_inst
+                    .get(target_ticker)
+                    .copied()
+                    .unwrap_or(InstrumentType::Etf);
+                // NEVER recommend consolidating into a buy-restricted instrument (e.g., single stock).
+                if req
+                    .constraints
+                    .as_ref()
+                    .map(|c| !c.can_buy(target_ticker, target_inst))
+                    .unwrap_or(false)
+                {
                     continue;
                 }
                 let rho = corr[idx_from][idx_to];
@@ -458,9 +506,11 @@ pub fn generate_portfolio_advice(req: &AdvisorRequest) -> Result<PortfolioAdviso
                 }
                 let target_er = ticker_er.get(target_ticker).copied().unwrap_or(0.0);
                 let fee_diff = h.expense_ratio - target_er;
-                // Flag if target is meaningfully cheaper (>= 5 bps) OR equal fee and significantly larger core holding.
+                // Flag if target is meaningfully cheaper (>= 5 bps), equal fee & larger core holding,
+                // OR source is a buy-restricted legacy instrument (e.g. single stock -> ETF consolidation).
                 let is_better = fee_diff >= 0.0005
-                    || (fee_diff >= -1e-6 && risky_pairs[idx_to].1 > risky_pairs[idx_from].1 * 1.5);
+                    || (fee_diff >= -1e-6 && risky_pairs[idx_to].1 > risky_pairs[idx_from].1 * 1.5)
+                    || from_buy_restricted;
                 if !is_better {
                     continue;
                 }
@@ -586,10 +636,24 @@ pub fn generate_portfolio_advice(req: &AdvisorRequest) -> Result<PortfolioAdviso
             });
         }
 
-        // 4. Contribution-Only ("No-Sell") Rebalancing Plan toward HRP Target Weights.
+        // 4. Contribution-Only ("No-Sell") Rebalancing Plan toward HRP Target Weights
+        //    (strictly respecting buy-compliance rules, e.g., ETF-only buys).
         let mut underweight_gaps: Vec<(usize, f64)> = Vec::new();
         let mut total_gap_dollars = 0.0;
         for (i, &w_tgt) in hrp.weights.iter().enumerate() {
+            let ticker = &risky_sleeve_tickers[i];
+            let inst_type = ticker_inst
+                .get(ticker)
+                .copied()
+                .unwrap_or(InstrumentType::Etf);
+            if req
+                .constraints
+                .as_ref()
+                .map(|c| !c.can_buy(ticker, inst_type))
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let w_cur = risky_weights[i];
             if w_tgt > w_cur + 0.005 {
                 let gap = (w_tgt - w_cur) * risky_sleeve_value;
@@ -746,7 +810,105 @@ pub fn generate_portfolio_advice(req: &AdvisorRequest) -> Result<PortfolioAdviso
         }
     }
 
-    // 7. Quantized Market Regime Overlay Alert.
+    // 7. Policy Constraints: Risk Tolerance & Asset-Class Allocation Band Checks.
+    if let Some(c) = &req.constraints {
+        if let (Some(max_vol), Some(rc)) = (c.effective_max_vol(), risky_risk_contribution.as_ref())
+        {
+            // Effective total-portfolio volatility accounting for the low-vol cash sleeve.
+            let est_total_vol = rc.portfolio_vol_annualized * (1.0 - cash_sleeve_weight);
+            if est_total_vol > max_vol + 0.005 {
+                actions.push(AdvisoryAction {
+                    priority: ActionPriority::High,
+                    category: ActionCategory::TrimRisk,
+                    headline: format!(
+                        "Portfolio vol ({:.1}%) exceeds risk-tolerance cap ({:.1}%)",
+                        est_total_vol * 100.0,
+                        max_vol * 100.0
+                    ),
+                    rationale: format!(
+                        "Risky sleeve runs at {:.1}% annualized vol ({:.1}% total portfolio vol with {:.1}% cash/T-bills). Shift new contributions into defensive ETFs or T-bills to bring risk within budget.",
+                        rc.portfolio_vol_annualized * 100.0,
+                        est_total_vol * 100.0,
+                        cash_sleeve_weight * 100.0
+                    ),
+                    estimated_impact: format!(
+                        "Need -{:.1}% annualized vol reduction to meet policy ceiling",
+                        (est_total_vol - max_vol) * 100.0
+                    ),
+                });
+            }
+        }
+
+        if let Some(tgt_cash) = c.effective_target_cash_weight() {
+            let diff = cash_sleeve_weight - tgt_cash;
+            if diff.abs() >= 0.05 {
+                let dir = if diff > 0.0 { "above" } else { "below" };
+                actions.push(AdvisoryAction {
+                    priority: ActionPriority::Low,
+                    category: ActionCategory::AllocationDrift,
+                    headline: format!(
+                        "Cash/T-bill sleeve ({:.1}%) is {:.1}% {} target ({:.1}%)",
+                        cash_sleeve_weight * 100.0,
+                        diff.abs() * 100.0,
+                        dir,
+                        tgt_cash * 100.0
+                    ),
+                    rationale: "Adjusting cash-reserve deployment aligns liquidity with your configured risk tolerance.".into(),
+                    estimated_impact: format!(
+                        "~${:.0} difference vs target cash sleeve",
+                        diff.abs() * total_value
+                    ),
+                });
+            }
+        }
+
+        for band in &c.allocation_bands {
+            let actual_val = group_values
+                .get(&band.group.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0.0);
+            let actual_w = actual_val / total_value;
+            if actual_w < band.min_weight - 0.005 {
+                let shortfall = (band.min_weight - actual_w) * total_value;
+                actions.push(AdvisoryAction {
+                    priority: ActionPriority::Medium,
+                    category: ActionCategory::AllocationDrift,
+                    headline: format!(
+                        "{} is underweight ({:.1}% vs {:.0}%-{:.0}% band)",
+                        band.group,
+                        actual_w * 100.0,
+                        band.min_weight * 100.0,
+                        band.max_weight * 100.0
+                    ),
+                    rationale: format!(
+                        "Route incoming cash or tax-sheltered rebalancing into compliant ETFs in {} to restore your target band.",
+                        band.group
+                    ),
+                    estimated_impact: format!("~${:.0} below band floor", shortfall),
+                });
+            } else if actual_w > band.max_weight + 0.005 {
+                let excess = (actual_w - band.max_weight) * total_value;
+                actions.push(AdvisoryAction {
+                    priority: ActionPriority::Medium,
+                    category: ActionCategory::AllocationDrift,
+                    headline: format!(
+                        "{} is overweight ({:.1}% vs {:.0}%-{:.0}% band)",
+                        band.group,
+                        actual_w * 100.0,
+                        band.min_weight * 100.0,
+                        band.max_weight * 100.0
+                    ),
+                    rationale: format!(
+                        "Avoid adding new capital to {} and rebalance inside tax-sheltered accounts if available.",
+                        band.group
+                    ),
+                    estimated_impact: format!("~${:.0} above band ceiling", excess),
+                });
+            }
+        }
+    }
+
+    // 8. Quantized Market Regime Overlay Alert.
     if let Some(regime) = &req.market_regime {
         if matches!(
             regime.regime,
@@ -781,6 +943,7 @@ pub fn generate_portfolio_advice(req: &AdvisorRequest) -> Result<PortfolioAdviso
         cash_sleeve_weight,
         weighted_expense_ratio,
         estimated_annual_fees,
+        req.constraints.as_ref(),
         risky_risk_contribution.as_ref(),
         risky_effective_bets.as_ref(),
         risky_student_t_cvar_95.as_ref(),
@@ -821,6 +984,7 @@ fn build_llm_context_markdown(
     cash_weight: f64,
     weighted_er: f64,
     annual_fees: f64,
+    constraints: Option<&PortfolioConstraints>,
     rc: Option<&RiskContributionReport>,
     enb: Option<&EffectiveBetsReport>,
     cvar: Option<&CvarReport>,
@@ -832,6 +996,9 @@ fn build_llm_context_markdown(
 ) -> String {
     let mut md = String::with_capacity(1024);
     md.push_str("# Keel Quantitative Portfolio Brief\n");
+    if let Some(c) = constraints {
+        md.push_str(&format!("- Policy Constraints: {}\n", c.describe()));
+    }
     md.push_str(&format!(
         "- Total Value: ${:.0} (Cash/T-Bill Sleeve: ${:.0} / {:.1}%, Risky Sleeve: ${:.0})\n",
         total_value,
