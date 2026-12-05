@@ -2,14 +2,13 @@ use clarabel::algebra::CscMatrix;
 use clarabel::solver::{
     DefaultSettingsBuilder, DefaultSolver, IPSolver, SolverStatus, SupportedConeT,
 };
+use faer::Mat;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::correlation::mantegna_distance;
-use crate::data::{
-    covariance_to_correlation, ledoit_wolf_covariance, CovarianceEstimate, ReturnMatrix,
-};
+use crate::data::{column_means, covariance_to_correlation, CovarianceEstimate, ReturnMatrix};
 use crate::error::{KeelError, Result};
 
 /// Agglomerative clustering linkage rule for Hierarchical Risk Parity.
@@ -166,30 +165,24 @@ pub fn hierarchical_risk_parity(
     }
 
     let corr = covariance_to_correlation(&cov.matrix)?;
-    let mut dist = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let d = mantegna_distance(corr[i][j]);
-            dist[i][j] = d;
-            dist[j][i] = d;
-        }
-    }
 
-    // Step 2: Agglomerative clustering with Lance-Williams distance updates.
-    let mut nodes: Vec<DendroNode> = (0..n)
-        .map(|_| DendroNode {
+    // Step 2: Agglomerative clustering with flat contiguous distance buffer and cached nearest neighbors.
+    let mut nodes: Vec<DendroNode> = Vec::with_capacity(2 * n - 1);
+    for _ in 0..n {
+        nodes.push(DendroNode {
             left: None,
             right: None,
             size: 1,
-        })
-        .collect();
+        });
+    }
     let mut active: Vec<usize> = (0..n).collect();
-    // Dynamic distance matrix indexed by cluster ID (up to 2N - 1).
-    let max_nodes = 2 * n - 1;
-    let mut cdist = vec![vec![0.0; max_nodes]; max_nodes];
+    let stride = 2 * n - 1;
+    let mut cdist = vec![0.0; stride * stride];
     for i in 0..n {
-        for j in 0..n {
-            cdist[i][j] = dist[i][j];
+        for j in (i + 1)..n {
+            let d = mantegna_distance(corr[i][j]);
+            cdist[i * stride + j] = d;
+            cdist[j * stride + i] = d;
         }
     }
 
@@ -197,9 +190,11 @@ pub fn hierarchical_risk_parity(
         let mut best_a = 0usize;
         let mut best_b = 1usize;
         let mut best_d = f64::INFINITY;
-        for ia in 0..active.len() {
-            for ib in (ia + 1)..active.len() {
-                let d = cdist[active[ia]][active[ib]];
+        let a_len = active.len();
+        for ia in 0..a_len {
+            let row_off = active[ia] * stride;
+            for ib in (ia + 1)..a_len {
+                let d = cdist[row_off + active[ib]];
                 if d < best_d {
                     best_d = d;
                     best_a = ia;
@@ -219,36 +214,42 @@ pub fn hierarchical_risk_parity(
             size: nodes[ca].size + nodes[cb].size,
         });
 
+        let ca_off = ca * stride;
+        let cb_off = cb * stride;
+        let new_off = new_id * stride;
+        let d_ab = cdist[ca_off + cb];
+        let d_ab_sq = d_ab * d_ab;
+
         // Update distances between `new_id` and every remaining active cluster `ck`.
         for &ck in &active {
             if ck == ca || ck == cb {
                 continue;
             }
-            let d_ak = cdist[ca][ck];
-            let d_bk = cdist[cb][ck];
+            let d_ak = cdist[ca_off + ck];
+            let d_bk = cdist[cb_off + ck];
             let d_new = match linkage {
                 LinkageMethod::Single => d_ak.min(d_bk),
                 LinkageMethod::Ward => {
                     let nk = nodes[ck].size as f64;
-                    let d_ab = cdist[ca][cb];
-                    let num = (na + nk) * d_ak * d_ak + (nb + nk) * d_bk * d_bk - nk * d_ab * d_ab;
+                    let num = (na + nk) * d_ak * d_ak + (nb + nk) * d_bk * d_bk - nk * d_ab_sq;
                     (num / (na + nb + nk)).max(0.0).sqrt()
                 }
             };
-            cdist[new_id][ck] = d_new;
-            cdist[ck][new_id] = d_new;
+            cdist[new_off + ck] = d_new;
+            cdist[ck * stride + new_id] = d_new;
         }
 
         // Remove `best_b` first (since `best_b > best_a`), then `best_a`, and push `new_id`.
-        active.remove(best_b);
-        active.remove(best_a);
+        active.swap_remove(best_b);
+        active.swap_remove(best_a);
         active.push(new_id);
     }
 
     // Step 3: Quasi-diagonalization (DFS leaf order).
     let root = active[0];
     let mut leaf_order = Vec::with_capacity(n);
-    let mut stack = vec![root];
+    let mut stack = Vec::with_capacity(n);
+    stack.push(root);
     while let Some(id) = stack.pop() {
         let node = &nodes[id];
         match (node.left, node.right) {
@@ -260,42 +261,44 @@ pub fn hierarchical_risk_parity(
         }
     }
 
-    // Step 4: Recursive bisection with inverse-variance cluster weighting.
+    // Step 4: Recursive bisection using index ranges into `leaf_order` (zero cluster clones).
     let mut weights = vec![1.0; n];
-    let mut clusters: Vec<Vec<usize>> = vec![leaf_order.clone()];
-    while !clusters.is_empty() {
-        let mut next_clusters = Vec::new();
-        for cluster in clusters {
-            if cluster.len() <= 1 {
-                continue;
-            }
-            let mid = cluster.len() / 2;
-            let left = cluster[..mid].to_vec();
-            let right = cluster[mid..].to_vec();
-
-            let var_l = cluster_variance(&cov.matrix, &left);
-            let var_r = cluster_variance(&cov.matrix, &right);
-            let alpha = if var_l + var_r <= 1e-18 {
-                0.5
-            } else {
-                1.0 - var_l / (var_l + var_r)
-            };
-
-            for &idx in &left {
-                weights[idx] *= alpha;
-            }
-            for &idx in &right {
-                weights[idx] *= 1.0 - alpha;
-            }
-
-            if left.len() > 1 {
-                next_clusters.push(left);
-            }
-            if right.len() > 1 {
-                next_clusters.push(right);
-            }
+    let mut ivp_buf = Vec::with_capacity(n);
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n);
+    ranges.push((0, n));
+    let mut head = 0;
+    while head < ranges.len() {
+        let (start, end) = ranges[head];
+        head += 1;
+        let len = end - start;
+        if len <= 1 {
+            continue;
         }
-        clusters = next_clusters;
+        let mid = start + len / 2;
+        let left = &leaf_order[start..mid];
+        let right = &leaf_order[mid..end];
+
+        let var_l = cluster_variance(&cov.matrix, left, &mut ivp_buf);
+        let var_r = cluster_variance(&cov.matrix, right, &mut ivp_buf);
+        let alpha = if var_l + var_r <= 1e-18 {
+            0.5
+        } else {
+            1.0 - var_l / (var_l + var_r)
+        };
+
+        for &idx in left {
+            weights[idx] *= alpha;
+        }
+        for &idx in right {
+            weights[idx] *= 1.0 - alpha;
+        }
+
+        if mid - start > 1 {
+            ranges.push((start, mid));
+        }
+        if end - mid > 1 {
+            ranges.push((mid, end));
+        }
     }
 
     let w_sum: f64 = weights.iter().sum();
@@ -316,26 +319,26 @@ pub fn hierarchical_risk_parity(
     })
 }
 
-fn cluster_variance(cov: &[Vec<f64>], indices: &[usize]) -> f64 {
-    let mut ivp: Vec<f64> = indices
-        .iter()
-        .map(|&i| {
-            let v = cov[i][i];
-            if v > 1e-18 {
-                1.0 / v
-            } else {
-                1e18
-            }
-        })
-        .collect();
-    let sum: f64 = ivp.iter().sum();
-    for w in &mut ivp {
-        *w /= sum;
+fn cluster_variance(cov: &[Vec<f64>], indices: &[usize], ivp: &mut Vec<f64>) -> f64 {
+    ivp.clear();
+    let mut sum = 0.0;
+    for &i in indices {
+        let v = cov[i][i];
+        let inv = if v > 1e-18 { 1.0 / v } else { 1e18 };
+        ivp.push(inv);
+        sum += inv;
+    }
+    let inv_sum = 1.0 / sum;
+    for w in ivp.iter_mut() {
+        *w *= inv_sum;
     }
     let mut var = 0.0;
     for (a, &ia) in indices.iter().enumerate() {
-        for (b, &ib) in indices.iter().enumerate() {
-            var += ivp[a] * cov[ia][ib] * ivp[b];
+        let wa = ivp[a];
+        let row = &cov[ia];
+        var += wa * wa * row[ia];
+        for (b, &ib) in indices.iter().enumerate().skip(a + 1) {
+            var += 2.0 * wa * row[ib] * ivp[b];
         }
     }
     var.max(0.0)
@@ -359,6 +362,10 @@ fn quadratic_form(mat: &[Vec<f64>], v: &[f64]) -> f64 {
 
 /// Module 8: Rank candidate diversifiers by how much portfolio risk they strip out when
 /// added as a `slice_weight` (e.g., `0.05` or `0.10`) allocation.
+///
+/// Precomputes the portfolio covariance block `S_PP` and cross-covariance block `S_PC` via
+/// two batched `faer` SIMD GEMMs and evaluates exact `(N + 1)` Ledoit-Wolf shrinkage per
+/// candidate in `O(T + N)` time without cloning or allocating `(N + 1) x (N + 1)` matrices.
 pub fn marginal_hedge_scanner(
     portfolio_returns: &ReturnMatrix,
     current_weights: &[f64],
@@ -371,6 +378,14 @@ pub fn marginal_hedge_scanner(
     candidates.validate()?;
     let t = portfolio_returns.n_obs();
     let n = portfolio_returns.n_assets();
+    let n_cands = candidates.n_assets();
+    if t < 2 {
+        return Err(KeelError::InsufficientData {
+            required: 2,
+            actual: t,
+            context: "marginal_hedge_scanner",
+        });
+    }
     if candidates.n_obs() != t {
         return Err(KeelError::DimensionMismatch {
             expected: t,
@@ -391,68 +406,151 @@ pub fn marginal_hedge_scanner(
         ));
     }
 
-    // Current portfolio daily return series.
-    let base_port_rets: Vec<f64> = portfolio_returns
-        .returns
-        .iter()
-        .map(|row| {
-            row.iter()
-                .zip(current_weights.iter())
-                .map(|(r, w)| r * w)
-                .sum()
-        })
-        .collect();
+    let t_f = t as f64;
+    let inv_t = 1.0 / t_f;
+    let n_f = n as f64;
 
-    let base_mean_daily: f64 = base_port_rets.iter().sum::<f64>() / (t as f64);
-    let base_cov = ledoit_wolf_covariance(portfolio_returns, annualization_factor)?;
-    let base_var_daily = quadratic_form(&base_cov.matrix, current_weights).max(1e-18);
+    // Center portfolio returns into contiguous Mat (T x N) and record per-day squared norms.
+    let p_means = column_means(&portfolio_returns.returns, n);
+    let base_mean_daily: f64 = p_means
+        .iter()
+        .zip(current_weights.iter())
+        .map(|(m, w)| m * w)
+        .sum();
+
+    let mut x_p = Mat::<f64>::zeros(t, n);
+    let mut p_row_norm2 = vec![0.0; t];
+    let mut p_row_norm4_sum = 0.0;
+    for (r, row) in portfolio_returns.returns.iter().enumerate() {
+        let mut norm2 = 0.0;
+        for (c, (&val, &m)) in row.iter().zip(p_means.iter()).enumerate() {
+            let d = val - m;
+            x_p.write(r, c, d);
+            norm2 += d * d;
+        }
+        p_row_norm2[r] = norm2;
+        p_row_norm4_sum += norm2 * norm2;
+    }
+
+    // Center candidate returns into contiguous Mat (T x C).
+    let c_means = column_means(&candidates.returns, n_cands);
+    let mut x_c = Mat::<f64>::zeros(t, n_cands);
+    for (r, row) in candidates.returns.iter().enumerate() {
+        for (c, (&val, &m)) in row.iter().zip(c_means.iter()).enumerate() {
+            x_c.write(r, c, val - m);
+        }
+    }
+
+    // Two batched SIMD GEMMs compute S_PP (N x N) and S_PC (N x C) for all candidates at once.
+    let gram_pp = x_p.transpose() * &x_p;
+    let gram_pc = x_p.transpose() * &x_c;
+
+    // Extract invariant portfolio covariance statistics once.
+    let mut diag_pp = vec![0.0; n];
+    let mut trace_pp = 0.0;
+    let mut off_diag_frob_sq_pp = 0.0;
+    let mut diag_sq_pp = 0.0;
+    let mut w_spp_w = 0.0;
+    for i in 0..n {
+        let d_ii = gram_pp.read(i, i) * inv_t;
+        diag_pp[i] = d_ii;
+        trace_pp += d_ii;
+        diag_sq_pp += d_ii * d_ii;
+        let wi = current_weights[i];
+        w_spp_w += wi * wi * d_ii;
+        for (j, &wj) in current_weights.iter().enumerate().skip(i + 1) {
+            let s_ij = gram_pp.read(i, j) * inv_t;
+            off_diag_frob_sq_pp += 2.0 * s_ij * s_ij;
+            w_spp_w += 2.0 * wi * wj * s_ij;
+        }
+    }
+    let frob_sq_pp = off_diag_frob_sq_pp + diag_sq_pp;
+    let w_l2_sq: f64 = current_weights.iter().map(|w| w * w).sum();
+
+    // Base Ledoit-Wolf shrunk portfolio variance.
+    let mu_0 = trace_pp / n_f;
+    let d2_0 = (off_diag_frob_sq_pp
+        + diag_pp
+            .iter()
+            .map(|&d| (d - mu_0) * (d - mu_0))
+            .sum::<f64>())
+        / n_f;
+    let b2_0 = ((p_row_norm4_sum - t_f * frob_sq_pp).max(0.0) / (t_f * t_f * n_f)).min(d2_0);
+    let delta_0 = if d2_0 <= 1e-18 {
+        0.0
+    } else {
+        (b2_0 / d2_0).clamp(0.0, 1.0)
+    };
+    let base_var_daily = ((1.0 - delta_0) * w_spp_w + delta_0 * mu_0 * w_l2_sq).max(1e-18);
     let base_var_ann = base_var_daily * annualization_factor;
     let base_vol_ann = base_var_ann.sqrt();
     let base_sharpe =
         (base_mean_daily * annualization_factor - risk_free_rate_annual) / base_vol_ann;
 
-    let cand_indices: Vec<usize> = (0..candidates.n_assets()).collect();
+    let n1_f = (n + 1) as f64;
+    let oma = 1.0 - slice_weight;
+    let oma2 = oma * oma;
+    let a2 = slice_weight * slice_weight;
+    let two_a_oma = 2.0 * slice_weight * oma;
+    let cand_indices: Vec<usize> = (0..n_cands).collect();
 
-    let eval_candidate = |c_idx: usize| -> Result<HedgeCandidateResult> {
-        // Build combined (N + 1)-asset ReturnMatrix so covariance is consistently Ledoit-Wolf shrunk.
-        let mut tickers = portfolio_returns.tickers.clone();
-        tickers.push(candidates.tickers[c_idx].clone());
-        let mut combined_rows = Vec::with_capacity(t);
-        let mut cand_col = Vec::with_capacity(t);
-        for row_idx in 0..t {
-            let mut row = Vec::with_capacity(n + 1);
-            row.extend_from_slice(&portfolio_returns.returns[row_idx]);
-            let cr = candidates.returns[row_idx][c_idx];
-            row.push(cr);
-            cand_col.push(cr);
-            combined_rows.push(row);
+    let eval_candidate = |c_idx: usize| -> HedgeCandidateResult {
+        // Compute candidate variance s_cc and augmented sum_t ||x_aug,t||_2^4 in one O(T) pass.
+        let mut s_cc_sum = 0.0;
+        let mut row_norm4_1 = 0.0;
+        for (r, &p_n2) in p_row_norm2.iter().enumerate() {
+            let xc = x_c.read(r, c_idx);
+            let xc2 = xc * xc;
+            s_cc_sum += xc2;
+            let aug_n2 = p_n2 + xc2;
+            row_norm4_1 += aug_n2 * aug_n2;
         }
-        let combined = ReturnMatrix {
-            tickers,
-            dates: portfolio_returns.dates.clone(),
-            returns: combined_rows,
+        let s_cc = s_cc_sum * inv_t;
+
+        // Compute w^T s_Pc and ||s_Pc||_2^2 in one O(N) pass from precomputed gram_pc.
+        let mut w_s_pc = 0.0;
+        let mut s_pc_norm2 = 0.0;
+        for (i, &wi) in current_weights.iter().enumerate() {
+            let s_ic = gram_pc.read(i, c_idx) * inv_t;
+            w_s_pc += wi * s_ic;
+            s_pc_norm2 += s_ic * s_ic;
+        }
+
+        // Exact (N + 1)-asset Ledoit-Wolf shrinkage scalars.
+        let mu_1 = (trace_pp + s_cc) / n1_f;
+        let frob_sq_1 = frob_sq_pp + 2.0 * s_pc_norm2 + s_cc * s_cc;
+        let diag_diff_sum: f64 = diag_pp.iter().map(|&d| (d - mu_1) * (d - mu_1)).sum();
+        let d2_1 = (off_diag_frob_sq_pp
+            + diag_diff_sum
+            + 2.0 * s_pc_norm2
+            + (s_cc - mu_1) * (s_cc - mu_1))
+            / n1_f;
+        let b2_1 = ((row_norm4_1 - t_f * frob_sq_1).max(0.0) / (t_f * t_f * n1_f)).min(d2_1);
+        let delta_1 = if d2_1 <= 1e-18 {
+            0.0
+        } else {
+            (b2_1 / d2_1).clamp(0.0, 1.0)
         };
-        let cov_aug = ledoit_wolf_covariance(&combined, annualization_factor)?;
 
-        let mut new_w = Vec::with_capacity(n + 1);
-        for &w in current_weights {
-            new_w.push(w * (1.0 - slice_weight));
-        }
-        new_w.push(slice_weight);
-
-        let new_var_daily = quadratic_form(&cov_aug.matrix, &new_w).max(1e-18);
+        // Exact quadratic form w'^T Sigma_aug w'.
+        let quad_s = oma2 * w_spp_w + two_a_oma * w_s_pc + a2 * s_cc;
+        let quad_i = mu_1 * (oma2 * w_l2_sq + a2);
+        let new_var_daily = ((1.0 - delta_1) * quad_s + delta_1 * quad_i).max(1e-18);
         let new_var_ann = new_var_daily * annualization_factor;
         let new_vol_ann = new_var_ann.sqrt();
 
-        let cand_mean_daily: f64 = cand_col.iter().sum::<f64>() / (t as f64);
-        let new_mean_daily =
-            (1.0 - slice_weight) * base_mean_daily + slice_weight * cand_mean_daily;
+        let new_mean_daily = oma * base_mean_daily + slice_weight * c_means[c_idx];
         let new_sharpe =
             (new_mean_daily * annualization_factor - risk_free_rate_annual) / new_vol_ann;
 
-        let corr_to_port = pearson_corr(&base_port_rets, &cand_col);
+        let corr_denom = (w_spp_w * s_cc).max(0.0).sqrt();
+        let corr_to_port = if corr_denom <= 1e-18 {
+            0.0
+        } else {
+            (w_s_pc / corr_denom).clamp(-1.0, 1.0)
+        };
 
-        Ok(HedgeCandidateResult {
+        HedgeCandidateResult {
             ticker: candidates.tickers[c_idx].clone(),
             correlation_to_portfolio: corr_to_port,
             base_vol_annualized: base_vol_ann,
@@ -462,20 +560,20 @@ pub fn marginal_hedge_scanner(
             sharpe_delta: new_sharpe - base_sharpe,
             base_sharpe,
             new_sharpe,
-        })
+        }
     };
 
     #[cfg(feature = "parallel")]
     let mut results: Vec<HedgeCandidateResult> = cand_indices
         .par_iter()
         .map(|&idx| eval_candidate(idx))
-        .collect::<Result<Vec<_>>>()?;
+        .collect();
 
     #[cfg(not(feature = "parallel"))]
     let mut results: Vec<HedgeCandidateResult> = cand_indices
         .iter()
         .map(|&idx| eval_candidate(idx))
-        .collect::<Result<Vec<_>>>()?;
+        .collect();
 
     // Rank best hedges first (highest variance reduction per dollar added).
     results.sort_by(|a, b| {
@@ -485,28 +583,6 @@ pub fn marginal_hedge_scanner(
     });
 
     Ok(results)
-}
-
-fn pearson_corr(a: &[f64], b: &[f64]) -> f64 {
-    let t = a.len() as f64;
-    let ma = a.iter().sum::<f64>() / t;
-    let mb = b.iter().sum::<f64>() / t;
-    let mut num = 0.0;
-    let mut va = 0.0;
-    let mut vb = 0.0;
-    for (&xa, &xb) in a.iter().zip(b.iter()) {
-        let da = xa - ma;
-        let db = xb - mb;
-        num += da * db;
-        va += da * da;
-        vb += db * db;
-    }
-    let denom = (va * vb).sqrt();
-    if denom <= 1e-18 {
-        0.0
-    } else {
-        (num / denom).clamp(-1.0, 1.0)
-    }
 }
 
 // ============================================================================
@@ -666,17 +742,31 @@ fn solve_rebalance_qp(
         .map(|row| row.iter().map(|&v| v * ann).collect())
         .collect();
 
-    // Build upper-triangular CSC for P (2 * Sigma_ann in top-left N x N block).
-    let mut p_triplets: Vec<(usize, usize, f64)> = Vec::new();
-    for (i, row_sigma) in sigma_ann.iter().enumerate() {
-        for (j, &s_ij) in row_sigma.iter().enumerate().skip(i) {
-            let val = 2.0 * s_ij;
+    // Build upper-triangular CSC for P directly column-by-column (already sorted, zero sorting).
+    let mut p_colptr = Vec::with_capacity(n_vars + 1);
+    let mut p_rowval = Vec::with_capacity(n * (n + 1) / 2);
+    let mut p_nzval = Vec::with_capacity(n * (n + 1) / 2);
+    p_colptr.push(0);
+    for j in 0..n {
+        for (i, row_sigma) in sigma_ann.iter().enumerate().take(j + 1) {
+            let val = 2.0 * row_sigma[j];
             if val.abs() > 0.0 || i == j {
-                p_triplets.push((i, j, val));
+                p_rowval.push(i);
+                p_nzval.push(val);
             }
         }
+        p_colptr.push(p_rowval.len());
     }
-    let p_mat = triplets_to_csc(n_vars, n_vars, &p_triplets);
+    for _ in n..n_vars {
+        p_colptr.push(p_rowval.len());
+    }
+    let p_mat = CscMatrix::new(n_vars, n_vars, p_colptr, p_rowval, p_nzval);
+
+    // Pre-group lot indices by asset to avoid O(N * M) scans.
+    let mut lots_by_asset: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (l, lot) in req.tax_lots.iter().enumerate() {
+        lots_by_asset[lot.asset_index].push(l);
+    }
 
     // Linear objective q: -2 * Sigma_ann * w_target for w, plus tiny turnover & gain tie-breaker
     // on buy/sell fractions so incoming cash is always preferred over wash trades and lower-gain
@@ -707,8 +797,8 @@ fn solve_rebalance_qp(
 
     // Build constraints A x + s = b.
     // Section 1: ZeroCone (equalities)
-    let mut a_triplets: Vec<(usize, usize, f64)> = Vec::new();
-    let mut b_vec: Vec<f64> = Vec::new();
+    let mut a_triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(6 * n + 4 * m);
+    let mut b_vec: Vec<f64> = Vec::with_capacity(4 * n + 2 * m + 4);
     let mut row = 0usize;
 
     // Eq 0: sum(w_i) = 1.0
@@ -722,10 +812,8 @@ fn solve_rebalance_qp(
     for (i, &cur_val) in current_values.iter().enumerate() {
         a_triplets.push((row, i, 1.0));
         a_triplets.push((row, n + i, -1.0));
-        for (l, lot) in req.tax_lots.iter().enumerate() {
-            if lot.asset_index == i {
-                a_triplets.push((row, 2 * n + l, 1.0));
-            }
+        for &l in &lots_by_asset[i] {
+            a_triplets.push((row, 2 * n + l, 1.0));
         }
         b_vec.push(cur_val / total_value);
         row += 1;
@@ -737,12 +825,10 @@ fn solve_rebalance_qp(
             a_triplets.push((row, n + i, 1.0));
             b_vec.push(0.0);
             row += 1;
-            for (l, lot) in req.tax_lots.iter().enumerate() {
-                if lot.asset_index == i {
-                    a_triplets.push((row, 2 * n + l, 1.0));
-                    b_vec.push(0.0);
-                    row += 1;
-                }
+            for &l in &lots_by_asset[i] {
+                a_triplets.push((row, 2 * n + l, 1.0));
+                b_vec.push(0.0);
+                row += 1;
             }
         }
     }

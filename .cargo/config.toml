@@ -1,0 +1,4 @@
+[target.wasm32-unknown-unknown]
+# Enable 128-bit WebAssembly SIMD (supported in Chrome, Firefox, and Safari 16.4+)
+# so `faer` matrix kernels and inner loops vectorize directly inside the browser.
+rustflags = ["-C", "target-feature=+simd128"]

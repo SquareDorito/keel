@@ -1,5 +1,5 @@
 use faer::prelude::SpSolverLstsq;
-use faer::{Mat, Side};
+use faer::Mat;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use rand_distr::{ChiSquared, StandardNormal};
@@ -268,37 +268,27 @@ pub fn student_t_cvar(
         ));
     }
 
-    // Scale matrix Psi = ((nu - 2) / nu) * Sigma so Cov(X) == Sigma.
+    // Exact 1D projection of a multivariate Student-t_nu(mu, Psi) distribution:
+    // For Psi = ((nu - 2) / nu) * Sigma, any linear combination w^T r has the EXACT
+    // univariate distribution w^T mu + sqrt(nu / U) * sqrt(w^T Psi w) * Z, where
+    // U ~ ChiSquared(nu) and Z ~ N(0, 1). This reduces Monte Carlo sampling from O(M * N)
+    // normal draws to O(M) — independent of portfolio size N.
     let nu = config.degrees_of_freedom;
-    let scale = (nu - 2.0) / nu;
-    let mut psi = Mat::from_fn(n, n, |r, c| cov.matrix[r][c] * scale);
-
-    // Cholesky decomposition with small diagonal jitter fallback if nearly singular.
-    let chol = match psi.cholesky(Side::Lower) {
-        Ok(c) => c,
-        Err(_) => {
-            for i in 0..n {
-                let diag = psi.read(i, i);
-                psi.write(i, i, diag + 1e-12);
-            }
-            psi.cholesky(Side::Lower).map_err(|_| {
-                KeelError::NumericalError(
-                    "covariance matrix is not positive definite for Cholesky decomposition".into(),
-                )
-            })?
+    let mut port_var = 0.0;
+    for (i, row) in cov.matrix.iter().enumerate() {
+        let wi = weights[i];
+        let mut dot = 0.0;
+        for (j, &c_ij) in row.iter().enumerate() {
+            dot += c_ij * weights[j];
         }
-    };
-
-    let l_mat = chol.compute_l();
-    // Precompute w_l = L^T * w so w^T L z = w_l^T z (exact linear projection of multivariate t).
-    let mut w_l = vec![0.0; n];
-    for (j, w_lj) in w_l.iter_mut().enumerate() {
-        let mut acc = 0.0;
-        for (i, &wi) in weights.iter().enumerate().skip(j) {
-            acc += l_mat.read(i, j) * wi;
-        }
-        *w_lj = acc;
+        port_var += wi * dot;
     }
+    if port_var <= 1e-18 || !port_var.is_finite() {
+        return Err(KeelError::NumericalError(
+            "portfolio variance is non-positive for Student-t CVaR".into(),
+        ));
+    }
+    let port_scale = (port_var * ((nu - 2.0) / nu)).sqrt();
     let port_mean: f64 = mean_returns
         .iter()
         .zip(weights.iter())
@@ -310,7 +300,7 @@ pub fn student_t_cvar(
     let n_sims = config.n_simulations;
 
     // Partition into deterministic chunks for parallel or sequential execution.
-    let chunk_size = 4_096usize;
+    let chunk_size = 8_192usize;
     let n_chunks = n_sims.div_ceil(chunk_size);
     let chunk_indices: Vec<usize> = (0..n_chunks).collect();
 
@@ -323,50 +313,68 @@ pub fn student_t_cvar(
         let chi_sq = ChiSquared::new(nu).expect("nu > 2.0 validated");
         let mut out = Vec::with_capacity(count);
 
-        for _ in 0..count {
-            let mut wealth = 1.0;
-            for _ in 0..horizon {
+        if horizon == 1 {
+            for _ in 0..count {
                 let u: f64 = rng.sample(chi_sq);
-                let t_scale = (nu / u).sqrt();
-                let mut dot = 0.0;
-                for &wlj in &w_l {
-                    let z: f64 = rng.sample(StandardNormal);
-                    dot += wlj * z;
-                }
-                let r_day = port_mean + t_scale * dot;
-                wealth *= 1.0 + r_day;
+                let z: f64 = rng.sample(StandardNormal);
+                out.push(port_mean + (nu / u).sqrt() * port_scale * z);
             }
-            out.push(wealth - 1.0);
+        } else {
+            for _ in 0..count {
+                let mut wealth = 1.0;
+                for _ in 0..horizon {
+                    let u: f64 = rng.sample(chi_sq);
+                    let z: f64 = rng.sample(StandardNormal);
+                    let r_day = port_mean + (nu / u).sqrt() * port_scale * z;
+                    wealth *= 1.0 + r_day;
+                }
+                out.push(wealth - 1.0);
+            }
         }
         out
     };
 
     #[cfg(feature = "parallel")]
-    let sim_returns: Vec<f64> = chunk_indices
+    let mut sim_returns: Vec<f64> = chunk_indices
         .par_iter()
         .flat_map(|&cid| run_chunk(cid))
         .collect();
 
     #[cfg(not(feature = "parallel"))]
-    let sim_returns: Vec<f64> = chunk_indices
+    let mut sim_returns: Vec<f64> = chunk_indices
         .iter()
         .flat_map(|&cid| run_chunk(cid))
         .collect();
 
-    Ok(summarize_tail_losses(&sim_returns, config.confidence))
+    Ok(summarize_tail_losses_in_place(
+        &mut sim_returns,
+        config.confidence,
+    ))
 }
 
 fn summarize_tail_losses(returns: &[f64], confidence: f64) -> CvarReport {
-    let mut sorted = returns.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut buf = returns.to_vec();
+    summarize_tail_losses_in_place(&mut buf, confidence)
+}
 
-    let t = sorted.len();
+/// Linear-time `O(M)` VaR/CVaR extraction via `select_nth_unstable_by` (avoids `O(M log M)` full sort).
+fn summarize_tail_losses_in_place(buf: &mut [f64], confidence: f64) -> CvarReport {
+    let t = buf.len();
+    let mean_return = buf.iter().sum::<f64>() / (t as f64);
     let tail_count = (((1.0 - confidence) * (t as f64)).floor() as usize).clamp(1, t);
-    let var = -sorted[tail_count - 1];
-    let tail_mean: f64 = sorted[..tail_count].iter().sum::<f64>() / (tail_count as f64);
-    let cvar = -tail_mean;
-    let worst_loss = -sorted[0];
-    let mean_return = sorted.iter().sum::<f64>() / (t as f64);
+
+    let (left, nth, _) = buf.select_nth_unstable_by(tail_count - 1, |a, b| a.total_cmp(b));
+    let var = -*nth;
+    let mut tail_sum = *nth;
+    let mut min_val = *nth;
+    for &r in left.iter() {
+        tail_sum += r;
+        if r < min_val {
+            min_val = r;
+        }
+    }
+    let cvar = -(tail_sum / (tail_count as f64));
+    let worst_loss = -min_val;
 
     CvarReport {
         confidence,
@@ -379,7 +387,7 @@ fn summarize_tail_losses(returns: &[f64], confidence: f64) -> CvarReport {
     }
 }
 
-/// Module 6: Factor Exposure Regression (full-sample + rolling OLS via `faer` QR decomposition).
+/// Module 6: Factor Exposure Regression (full-sample QR + incremental sliding Gram-Cholesky OLS).
 pub fn factor_exposure_regression(
     portfolio_returns: &[f64],
     factors: &ReturnMatrix,
@@ -418,39 +426,7 @@ pub fn factor_exposure_regression(
     let full_sample = fit_ols(portfolio_returns, &factors.returns, k, None, ann)?;
 
     let rolling = if rolling_window >= min_obs && rolling_window <= t {
-        let ends: Vec<usize> = (rolling_window..=t).collect();
-
-        #[cfg(feature = "parallel")]
-        let snaps: Result<Vec<FactorRegressionSnapshot>> = ends
-            .par_iter()
-            .map(|&end| {
-                let start = end - rolling_window;
-                fit_ols(
-                    &portfolio_returns[start..end],
-                    &factors.returns[start..end],
-                    k,
-                    Some(factors.dates[end - 1]),
-                    ann,
-                )
-            })
-            .collect();
-
-        #[cfg(not(feature = "parallel"))]
-        let snaps: Result<Vec<FactorRegressionSnapshot>> = ends
-            .iter()
-            .map(|&end| {
-                let start = end - rolling_window;
-                fit_ols(
-                    &portfolio_returns[start..end],
-                    &factors.returns[start..end],
-                    k,
-                    Some(factors.dates[end - 1]),
-                    ann,
-                )
-            })
-            .collect();
-
-        snaps?
+        rolling_ols_incremental(portfolio_returns, factors, rolling_window, ann)?
     } else {
         Vec::new()
     };
@@ -461,6 +437,198 @@ pub fn factor_exposure_regression(
         rolling_window,
         rolling,
     })
+}
+
+/// Incremental `O(T * K^2)` sliding-window OLS using a `(K+1) x (K+1)` Gram matrix + inline Cholesky,
+/// falling back to `faer` QR if any window is near-singular.
+fn rolling_ols_incremental(
+    y: &[f64],
+    factors: &ReturnMatrix,
+    w: usize,
+    annualization_factor: f64,
+) -> Result<Vec<FactorRegressionSnapshot>> {
+    let t = y.len();
+    let k = factors.n_assets();
+    let p = k + 1;
+    let total_steps = t - w + 1;
+
+    // Flatten augmented design rows `[1.0, f_0, ..., f_{k-1}]` for contiguous cache-friendly access.
+    let mut x_flat = vec![0.0; t * p];
+    for (r, row) in factors.returns.iter().enumerate() {
+        let base = r * p;
+        x_flat[base] = 1.0;
+        x_flat[(base + 1)..(base + p)].copy_from_slice(row);
+    }
+
+    let mut xtx = vec![0.0; p * p];
+    let mut xty = vec![0.0; p];
+    let mut l_buf = vec![0.0; p * p];
+    let mut theta = vec![0.0; p];
+    let mut yty: f64;
+    let w_f = w as f64;
+    let dof = (w - p) as f64;
+    let ann_sqrt = annualization_factor.sqrt();
+
+    let recompute = |win_start: usize, xtx: &mut [f64], xty: &mut [f64]| -> f64 {
+        xtx.fill(0.0);
+        xty.fill(0.0);
+        let mut yy = 0.0;
+        for row_idx in win_start..(win_start + w) {
+            let xr = &x_flat[(row_idx * p)..((row_idx + 1) * p)];
+            let yi = y[row_idx];
+            yy += yi * yi;
+            for a in 0..p {
+                let xa = xr[a];
+                xty[a] += xa * yi;
+                let xtx_row = &mut xtx[(a * p)..((a + 1) * p)];
+                for b in a..p {
+                    xtx_row[b] += xa * xr[b];
+                }
+            }
+        }
+        for a in 0..p {
+            for b in (a + 1)..p {
+                xtx[b * p + a] = xtx[a * p + b];
+            }
+        }
+        yy
+    };
+
+    let solve_window = |win_start: usize,
+                        end: usize,
+                        xtx: &[f64],
+                        xty: &[f64],
+                        yty: f64,
+                        l_buf: &mut [f64],
+                        theta: &mut [f64]|
+     -> Result<FactorRegressionSnapshot> {
+        if solve_spd_cholesky(xtx, xty, p, l_buf, theta) {
+            let alpha_daily = theta[0];
+            let mut fit_dot = 0.0;
+            for a in 0..p {
+                fit_dot += theta[a] * xty[a];
+            }
+            let ss_res = (yty - fit_dot).max(0.0);
+            let ss_tot = (yty - (xty[0] * xty[0]) / w_f).max(0.0);
+            let r_squared = if ss_tot <= 1e-18 {
+                0.0
+            } else {
+                (1.0 - ss_res / ss_tot).clamp(0.0, 1.0)
+            };
+            let adj_r_squared = if w > p {
+                1.0 - (1.0 - r_squared) * ((w - 1) as f64) / dof
+            } else {
+                r_squared
+            };
+            let residual_var = if w > p { ss_res / dof } else { 0.0 };
+            let idio_vol_ann = residual_var.max(0.0).sqrt() * ann_sqrt;
+
+            Ok(FactorRegressionSnapshot {
+                date: Some(factors.dates[end - 1]),
+                alpha_daily,
+                alpha_annualized: alpha_daily * annualization_factor,
+                betas: theta[1..p].to_vec(),
+                r_squared,
+                adj_r_squared,
+                idiosyncratic_vol_annualized: idio_vol_ann,
+            })
+        } else {
+            fit_ols(
+                &y[win_start..end],
+                &factors.returns[win_start..end],
+                k,
+                Some(factors.dates[end - 1]),
+                annualization_factor,
+            )
+        }
+    };
+
+    let mut out = Vec::with_capacity(total_steps);
+    yty = recompute(0, &mut xtx, &mut xty);
+    out.push(solve_window(0, w, &xtx, &xty, yty, &mut l_buf, &mut theta)?);
+
+    const REFRESH_INTERVAL: usize = 128;
+    for (step, end) in ((w + 1)..=t).enumerate() {
+        let win_start = end - w;
+        if (step + 1) % REFRESH_INTERVAL == 0 {
+            yty = recompute(win_start, &mut xtx, &mut xty);
+        } else {
+            let out_idx = win_start - 1;
+            let in_idx = end - 1;
+            let x_out = &x_flat[(out_idx * p)..((out_idx + 1) * p)];
+            let x_in = &x_flat[(in_idx * p)..((in_idx + 1) * p)];
+            let y_out = y[out_idx];
+            let y_in = y[in_idx];
+
+            yty += y_in * y_in - y_out * y_out;
+            for a in 0..p {
+                let in_a = x_in[a];
+                let out_a = x_out[a];
+                xty[a] += in_a * y_in - out_a * y_out;
+                let xtx_row = &mut xtx[(a * p)..((a + 1) * p)];
+                for b in a..p {
+                    xtx_row[b] += in_a * x_in[b] - out_a * x_out[b];
+                }
+            }
+            for a in 0..p {
+                for b in (a + 1)..p {
+                    xtx[b * p + a] = xtx[a * p + b];
+                }
+            }
+        }
+        out.push(solve_window(
+            win_start, end, &xtx, &xty, yty, &mut l_buf, &mut theta,
+        )?);
+    }
+
+    Ok(out)
+}
+
+/// Inline zero-allocation Cholesky solver for tiny `p x p` symmetric positive-definite Gram matrices.
+fn solve_spd_cholesky(a: &[f64], b: &[f64], p: usize, l: &mut [f64], x: &mut [f64]) -> bool {
+    for i in 0..p {
+        let i_off = i * p;
+        for j in 0..=i {
+            let j_off = j * p;
+            let mut sum = a[i_off + j];
+            for m in 0..j {
+                sum -= l[i_off + m] * l[j_off + m];
+            }
+            if i == j {
+                if sum <= 1e-16 || !sum.is_finite() {
+                    return false;
+                }
+                l[i_off + i] = sum.sqrt();
+            } else {
+                l[i_off + j] = sum / l[j_off + j];
+            }
+        }
+    }
+
+    // Forward substitution: L z = b
+    for i in 0..p {
+        let i_off = i * p;
+        let mut sum = b[i];
+        for m in 0..i {
+            sum -= l[i_off + m] * x[m];
+        }
+        x[i] = sum / l[i_off + i];
+    }
+
+    // Back substitution: L^T x = z
+    for i in (0..p).rev() {
+        let mut sum = x[i];
+        for m in (i + 1)..p {
+            sum -= l[m * p + i] * x[m];
+        }
+        let val = sum / l[i * p + i];
+        if !val.is_finite() {
+            return false;
+        }
+        x[i] = val;
+    }
+
+    true
 }
 
 fn fit_ols(

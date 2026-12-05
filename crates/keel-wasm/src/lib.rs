@@ -208,3 +208,100 @@ pub fn tax_aware_rebalance(cov: JsValue, request: JsValue) -> Result<JsValue, Js
     let out = keel::tax_aware_rebalance(&cov, &request).map_err(map_err)?;
     to_js(&out)
 }
+
+/// Stateful WASM handle keeping aligned returns, Ledoit-Wolf covariance, and correlation
+/// in WASM linear memory so interactive "what-if" weight sliders only pass a `Float64Array`
+/// across the JS<->WASM boundary with zero re-serialization or covariance recomputation.
+#[wasm_bindgen]
+pub struct WasmPortfolioSession {
+    returns: ReturnMatrix,
+    cov: CovarianceEstimate,
+    corr: Vec<Vec<f64>>,
+    mean_returns: Vec<f64>,
+}
+
+#[wasm_bindgen]
+impl WasmPortfolioSession {
+    /// Construct a session from a `ReturnMatrix` JS object and annualization factor (e.g., `252.0`).
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        returns: JsValue,
+        annualization_factor: f64,
+    ) -> Result<WasmPortfolioSession, JsValue> {
+        let returns: ReturnMatrix = from_js(returns)?;
+        let cov = keel::ledoit_wolf_covariance(&returns, annualization_factor).map_err(map_err)?;
+        let corr = keel::covariance_to_correlation(&cov.matrix).map_err(map_err)?;
+        let n = returns.n_assets();
+        let t = returns.n_obs() as f64;
+        let mut mean_returns = vec![0.0; n];
+        for row in &returns.returns {
+            for (m, &v) in mean_returns.iter_mut().zip(row.iter()) {
+                *m += v;
+            }
+        }
+        for m in &mut mean_returns {
+            *m /= t;
+        }
+        Ok(Self {
+            returns,
+            cov,
+            corr,
+            mean_returns,
+        })
+    }
+
+    /// Instant what-if risk contribution accepting a JS `Float64Array` of weights.
+    pub fn risk_contribution(&self, weights: &[f64]) -> Result<JsValue, JsValue> {
+        let out = keel::risk_contribution(&self.cov, weights).map_err(map_err)?;
+        to_js(&out)
+    }
+
+    /// Instant what-if Effective Number of Bets accepting a JS `Float64Array` of weights.
+    pub fn effective_number_of_bets(&self, weights: &[f64]) -> Result<JsValue, JsValue> {
+        let out = keel::effective_number_of_bets(&self.cov, Some(weights)).map_err(map_err)?;
+        to_js(&out)
+    }
+
+    /// Correlation MST computed directly from cached correlation matrix.
+    pub fn correlation_mst(&self) -> Result<JsValue, JsValue> {
+        let out = keel::correlation_mst(&self.returns.tickers, &self.corr).map_err(map_err)?;
+        to_js(&out)
+    }
+
+    /// Instant what-if Historical Simulation CVaR accepting a JS `Float64Array` of weights.
+    pub fn historical_cvar(&self, weights: &[f64], confidence: f64) -> Result<JsValue, JsValue> {
+        let port_rets = keel::static_portfolio_returns(&self.returns, weights).map_err(map_err)?;
+        let out = keel::historical_cvar(&port_rets, confidence).map_err(map_err)?;
+        to_js(&out)
+    }
+
+    /// Instant what-if Student-t Monte Carlo CVaR accepting a JS `Float64Array` of weights.
+    pub fn student_t_cvar(&self, weights: &[f64], config: JsValue) -> Result<JsValue, JsValue> {
+        let config: StudentTCvarConfig = if config.is_undefined() || config.is_null() {
+            StudentTCvarConfig::default()
+        } else {
+            from_js(config)?
+        };
+        let out = keel::student_t_cvar(&self.mean_returns, &self.cov, weights, &config)
+            .map_err(map_err)?;
+        to_js(&out)
+    }
+
+    /// HRP target allocation computed from cached Ledoit-Wolf covariance.
+    pub fn hierarchical_risk_parity(&self, linkage: JsValue) -> Result<JsValue, JsValue> {
+        let linkage: LinkageMethod = if linkage.is_undefined() || linkage.is_null() {
+            LinkageMethod::Single
+        } else {
+            from_js(linkage)?
+        };
+        let out = keel::hierarchical_risk_parity(&self.cov, linkage).map_err(map_err)?;
+        to_js(&out)
+    }
+
+    /// Tax-aware rebalancing solved directly against cached Ledoit-Wolf covariance.
+    pub fn tax_aware_rebalance(&self, request: JsValue) -> Result<JsValue, JsValue> {
+        let request: RebalanceRequest = from_js(request)?;
+        let out = keel::tax_aware_rebalance(&self.cov, &request).map_err(map_err)?;
+        to_js(&out)
+    }
+}

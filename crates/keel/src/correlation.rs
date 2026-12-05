@@ -1,4 +1,4 @@
-use faer::Side;
+use faer::{Mat, Side};
 use petgraph::algo::min_spanning_tree;
 use petgraph::data::Element;
 use petgraph::graph::UnGraph;
@@ -113,23 +113,17 @@ pub struct CorrelationMst {
     pub total_distance: f64,
 }
 
-/// Compute Pearson correlation matrix over a slice of return rows (`T x N`).
+/// Compute Pearson correlation matrix over a slice of return rows (`T x N`) using `faer` SIMD GEMM.
 pub(crate) fn correlation_from_rows(rows: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
     let t = rows.len();
     if t < 2 || n == 0 {
         return vec![vec![0.0; n]; n];
     }
     let means = column_means(rows, n);
-    let mut cov = vec![vec![0.0; n]; n];
-    for row in rows {
-        for i in 0..n {
-            let di = row[i] - means[i];
-            for j in i..n {
-                cov[i][j] += di * (row[j] - means[j]);
-            }
-        }
-    }
-    let stds: Vec<f64> = (0..n).map(|i| cov[i][i].max(0.0).sqrt()).collect();
+    let x_c = Mat::from_fn(t, n, |r, c| rows[r][c] - means[c]);
+    let gram = x_c.transpose() * &x_c;
+
+    let stds: Vec<f64> = (0..n).map(|i| gram.read(i, i).max(0.0).sqrt()).collect();
     let mut corr = vec![vec![0.0; n]; n];
     for i in 0..n {
         corr[i][i] = 1.0;
@@ -137,7 +131,7 @@ pub(crate) fn correlation_from_rows(rows: &[Vec<f64>], n: usize) -> Vec<Vec<f64>
             let val = if stds[i] <= 1e-15 || stds[j] <= 1e-15 {
                 0.0
             } else {
-                (cov[i][j] / (stds[i] * stds[j])).clamp(-1.0, 1.0)
+                (gram.read(i, j) / (stds[i] * stds[j])).clamp(-1.0, 1.0)
             };
             corr[i][j] = val;
             corr[j][i] = val;
@@ -146,20 +140,106 @@ pub(crate) fn correlation_from_rows(rows: &[Vec<f64>], n: usize) -> Vec<Vec<f64>
     corr
 }
 
-fn mean_off_diagonal(corr: &[Vec<f64>]) -> f64 {
-    let n = corr.len();
+/// Compute average off-diagonal correlation across sliding windows `[end - w .. end]`
+/// using an incremental `O(N^2)` window update with periodic exact refresh to prevent drift.
+fn rolling_avg_corr_range(
+    returns: &[Vec<f64>],
+    dates: &[i32],
+    n: usize,
+    w: usize,
+    start_end: usize,
+    stop_end: usize,
+) -> Vec<RollingAvgCorrelationPoint> {
+    if start_end >= stop_end {
+        return Vec::new();
+    }
+    let out_len = stop_end - start_end;
+    let mut out = Vec::with_capacity(out_len);
     if n < 2 {
-        return 1.0;
-    }
-    let mut sum = 0.0;
-    let mut count = 0usize;
-    for (i, row) in corr.iter().enumerate() {
-        for &val in row.iter().skip(i + 1) {
-            sum += val;
-            count += 1;
+        for end in start_end..stop_end {
+            out.push(RollingAvgCorrelationPoint {
+                date: dates[end - 1],
+                avg_correlation: 1.0,
+            });
         }
+        return out;
     }
-    sum / (count as f64)
+
+    let inv_w = 1.0 / (w as f64);
+    let inv_pairs = 2.0 / ((n * (n - 1)) as f64);
+    let mut sum = vec![0.0; n];
+    let mut sum_prod = vec![0.0; n * n];
+    let mut inv_std = vec![0.0; n];
+
+    let recompute = |win_start: usize, sum: &mut [f64], sum_prod: &mut [f64]| {
+        sum.fill(0.0);
+        sum_prod.fill(0.0);
+        for row in &returns[win_start..(win_start + w)] {
+            for (i, &ri) in row.iter().enumerate() {
+                sum[i] += ri;
+                let sp_row = &mut sum_prod[(i * n)..((i + 1) * n)];
+                for j in i..n {
+                    sp_row[j] += ri * row[j];
+                }
+            }
+        }
+    };
+
+    let eval_avg = |sum: &[f64], sum_prod: &[f64], inv_std: &mut [f64]| -> f64 {
+        for i in 0..n {
+            let var = sum_prod[i * n + i] - sum[i] * sum[i] * inv_w;
+            inv_std[i] = if var > 1e-30 { 1.0 / var.sqrt() } else { 0.0 };
+        }
+        let mut acc = 0.0;
+        for i in 0..n {
+            let si = sum[i] * inv_w;
+            let isi = inv_std[i];
+            if isi == 0.0 {
+                continue;
+            }
+            let sp_row = &sum_prod[(i * n)..((i + 1) * n)];
+            for j in (i + 1)..n {
+                let isj = inv_std[j];
+                if isj != 0.0 {
+                    let cov = sp_row[j] - si * sum[j];
+                    acc += (cov * isi * isj).clamp(-1.0, 1.0);
+                }
+            }
+        }
+        acc * inv_pairs
+    };
+
+    recompute(start_end - w, &mut sum, &mut sum_prod);
+    out.push(RollingAvgCorrelationPoint {
+        date: dates[start_end - 1],
+        avg_correlation: eval_avg(&sum, &sum_prod, &mut inv_std),
+    });
+
+    const REFRESH_INTERVAL: usize = 256;
+    for (step, end) in ((start_end + 1)..stop_end).enumerate() {
+        let win_start = end - w;
+        if (step + 1) % REFRESH_INTERVAL == 0 {
+            recompute(win_start, &mut sum, &mut sum_prod);
+        } else {
+            let r_out = &returns[win_start - 1];
+            let r_in = &returns[end - 1];
+            for i in 0..n {
+                let in_i = r_in[i];
+                let out_i = r_out[i];
+                sum[i] += in_i - out_i;
+                let sp_row = &mut sum_prod[(i * n)..((i + 1) * n)];
+                for j in i..n {
+                    sp_row[j] += in_i * r_in[j] - out_i * r_out[j];
+                }
+            }
+        }
+        out.push(RollingAvgCorrelationPoint {
+            date: dates[end - 1],
+            avg_correlation: eval_avg(&sum, &sum_prod, &mut inv_std),
+        });
+    }
+
+    out
 }
 
 /// Module 1: Rolling Correlation, Regime Drift & Downside Correlation.
@@ -242,33 +322,34 @@ pub fn rolling_correlation_regime(
         (None, 0)
     };
 
-    // Rolling average pairwise correlation across sliding short windows.
+    // Rolling average pairwise correlation via chunked incremental O(N^2) sliding windows.
     let w = config.short_window;
-    let window_ends: Vec<usize> = (w..=t).collect();
+    let total_steps = t - w + 1;
 
     #[cfg(feature = "parallel")]
-    let rolling_avg_correlation: Vec<RollingAvgCorrelationPoint> = window_ends
-        .par_iter()
-        .map(|&end| {
-            let corr = correlation_from_rows(&returns.returns[(end - w)..end], n);
-            RollingAvgCorrelationPoint {
-                date: returns.dates[end - 1],
-                avg_correlation: mean_off_diagonal(&corr),
-            }
-        })
-        .collect();
+    let rolling_avg_correlation: Vec<RollingAvgCorrelationPoint> = {
+        let n_threads = rayon::current_num_threads().max(1);
+        // Only split across threads when each chunk covers more than 2x the window setup cost.
+        if total_steps >= 2 * w * 2 && n_threads > 1 {
+            let chunk = total_steps.div_ceil(n_threads).max(w);
+            let ranges: Vec<(usize, usize)> = (0..total_steps)
+                .step_by(chunk)
+                .map(|off| (w + off, (w + off + chunk).min(t + 1)))
+                .collect();
+            ranges
+                .par_iter()
+                .flat_map(|&(s, e)| {
+                    rolling_avg_corr_range(&returns.returns, &returns.dates, n, w, s, e)
+                })
+                .collect()
+        } else {
+            rolling_avg_corr_range(&returns.returns, &returns.dates, n, w, w, t + 1)
+        }
+    };
 
     #[cfg(not(feature = "parallel"))]
-    let rolling_avg_correlation: Vec<RollingAvgCorrelationPoint> = window_ends
-        .iter()
-        .map(|&end| {
-            let corr = correlation_from_rows(&returns.returns[(end - w)..end], n);
-            RollingAvgCorrelationPoint {
-                date: returns.dates[end - 1],
-                avg_correlation: mean_off_diagonal(&corr),
-            }
-        })
-        .collect();
+    let rolling_avg_correlation: Vec<RollingAvgCorrelationPoint> =
+        rolling_avg_corr_range(&returns.returns, &returns.dates, n, w, w, t + 1);
 
     Ok(CorrelationRegimeReport {
         tickers: returns.tickers.clone(),

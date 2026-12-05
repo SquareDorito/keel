@@ -472,7 +472,7 @@ pub fn compute_twr(points: &[ValuationPoint], timing: CashFlowTiming) -> Result<
     })
 }
 
-/// Compute the unbiased (`T - 1`) sample covariance matrix.
+/// Compute the unbiased (`T - 1`) sample covariance matrix using `faer` SIMD GEMM.
 pub fn sample_covariance(
     returns: &ReturnMatrix,
     annualization_factor: f64,
@@ -489,20 +489,14 @@ pub fn sample_covariance(
     }
 
     let means = column_means(&returns.returns, n);
-    let denom = (t - 1) as f64;
-    let mut cov = vec![vec![0.0; n]; n];
+    let x_c = Mat::from_fn(t, n, |r, c| returns.returns[r][c] - means[c]);
+    let gram = x_c.transpose() * &x_c;
+    let inv_denom = 1.0 / ((t - 1) as f64);
 
-    for row in &returns.returns {
-        for i in 0..n {
-            let di = row[i] - means[i];
-            for j in i..n {
-                cov[i][j] += di * (row[j] - means[j]);
-            }
-        }
-    }
+    let mut cov = vec![vec![0.0; n]; n];
     for i in 0..n {
         for j in i..n {
-            let val = cov[i][j] / denom;
+            let val = gram.read(i, j) * inv_denom;
             cov[i][j] = val;
             cov[j][i] = val;
         }
@@ -519,8 +513,9 @@ pub fn sample_covariance(
 
 /// Compute the Ledoit-Wolf (2004) analytically shrunk covariance matrix toward a scaled identity target.
 ///
-/// Guarantees a well-conditioned, symmetric positive-definite covariance matrix even when
-/// the number of assets `N` is large relative to the lookback window `T`.
+/// Uses `faer` SIMD GEMM for `S = (1/T) X_c^T X_c` and the exact Frobenius identity
+/// `sum_t ||x_t x_t^T - S||_F^2 = sum_t ||x_t||_2^4 - T ||S||_F^2`, reducing the shrinkage
+/// estimator from `O(T N^2)` scalar loops to `O(T N + N^2)` on top of SIMD GEMM.
 pub fn ledoit_wolf_covariance(
     returns: &ReturnMatrix,
     annualization_factor: f64,
@@ -545,61 +540,52 @@ pub fn ledoit_wolf_covariance(
     let t_f = t as f64;
     let n_f = n as f64;
 
-    // Centered observations X_c (T x N).
-    let centered: Vec<Vec<f64>> = returns
-        .returns
-        .iter()
-        .map(|row| row.iter().zip(means.iter()).map(|(x, m)| x - m).collect())
-        .collect();
-
-    // MLE sample covariance S = (1 / T) * X_c^T X_c (as in Ledoit & Wolf 2004).
-    let mut s = vec![vec![0.0; n]; n];
-    for row in &centered {
-        for i in 0..n {
-            let xi = row[i];
-            for j in i..n {
-                s[i][j] += xi * row[j];
-            }
+    // Build contiguous centered matrix X_c (T x N) and accumulate sum_t ||x_t||_2^4 in one pass.
+    let mut x_c = Mat::<f64>::zeros(t, n);
+    let mut row_norm4_sum = 0.0;
+    for (r, row) in returns.returns.iter().enumerate() {
+        let mut norm2 = 0.0;
+        for (c, (&val, &m)) in row.iter().zip(means.iter()).enumerate() {
+            let d = val - m;
+            x_c.write(r, c, d);
+            norm2 += d * d;
         }
+        row_norm4_sum += norm2 * norm2;
     }
+
+    // MLE sample covariance S = (1 / T) * X_c^T X_c via SIMD-accelerated GEMM.
+    let gram = x_c.transpose() * &x_c;
+    let inv_t = 1.0 / t_f;
+
+    let mut trace = 0.0;
+    let mut s_frob_sq = 0.0;
     for i in 0..n {
-        for j in i..n {
-            let v = s[i][j] / t_f;
-            s[i][j] = v;
-            s[j][i] = v;
+        let diag = gram.read(i, i) * inv_t;
+        trace += diag;
+        s_frob_sq += diag * diag;
+        for j in (i + 1)..n {
+            let v = gram.read(i, j) * inv_t;
+            s_frob_sq += 2.0 * v * v;
         }
     }
 
     // Target F = mu * I where mu = tr(S) / N.
-    let trace: f64 = (0..n).map(|i| s[i][i]).sum();
     let mu = trace / n_f;
 
-    // d^2 = ||S - F||_F^2 / N.
+    // d^2 = ||S - F||_F^2 / N computed with explicit diagonal differences to avoid cancellation.
     let mut d2_sum = 0.0;
-    for (i, row) in s.iter().enumerate() {
-        for (j, &val) in row.iter().enumerate() {
-            let target = if i == j { mu } else { 0.0 };
-            let diff = val - target;
-            d2_sum += diff * diff;
+    for i in 0..n {
+        let diag_diff = gram.read(i, i) * inv_t - mu;
+        d2_sum += diag_diff * diag_diff;
+        for j in (i + 1)..n {
+            let v = gram.read(i, j) * inv_t;
+            d2_sum += 2.0 * v * v;
         }
     }
     let d2 = d2_sum / n_f;
 
-    // b_bar^2 = (1 / (T^2 * N)) * sum_t ||x_t x_t^T - S||_F^2
-    let mut b2_acc = 0.0;
-    for row in &centered {
-        // ||x x^T - S||_F^2 = (x^T x)^2 - 2 x^T S x + ||S||_F^2
-        // Computing directly avoids O(N^2) temporary allocation per row while staying exact.
-        let mut sq_err = 0.0;
-        for i in 0..n {
-            let xi = row[i];
-            for j in 0..n {
-                let diff = xi * row[j] - s[i][j];
-                sq_err += diff * diff;
-            }
-        }
-        b2_acc += sq_err;
-    }
+    // Exact identity: sum_t ||x_t x_t^T - S||_F^2 = sum_t ||x_t||_2^4 - T ||S||_F^2.
+    let b2_acc = (row_norm4_sum - t_f * s_frob_sq).max(0.0);
     let b2_bar = b2_acc / (t_f * t_f * n_f);
     let b2 = b2_bar.min(d2);
 
@@ -610,11 +596,15 @@ pub fn ledoit_wolf_covariance(
     };
 
     // Sigma = (1 - delta) * S + delta * mu * I.
+    let keep = 1.0 - delta;
+    let shift = delta * mu;
     let mut shrunk = vec![vec![0.0; n]; n];
     for i in 0..n {
-        for j in 0..n {
-            let target = if i == j { mu } else { 0.0 };
-            shrunk[i][j] = (1.0 - delta) * s[i][j] + delta * target;
+        shrunk[i][i] = keep * (gram.read(i, i) * inv_t) + shift;
+        for j in (i + 1)..n {
+            let v = keep * (gram.read(i, j) * inv_t);
+            shrunk[i][j] = v;
+            shrunk[j][i] = v;
         }
     }
 

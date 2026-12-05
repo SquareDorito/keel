@@ -380,3 +380,158 @@ fn module9_tax_aware_rebalancer_respects_capital_gains_cap_and_cash_priority() {
     assert!(plan.realized_long_term_gain <= 5_000.0 + 1e-2);
     assert!((plan.total_portfolio_value - 120_000.0).abs() < 1e-6);
 }
+
+#[test]
+fn parity_optimized_ledoit_wolf_matches_naive_formula() {
+    let (returns, _) = synthetic_market_returns(200);
+    let fast = ledoit_wolf_covariance(&returns, 252.0).unwrap();
+
+    // Brute-force O(T N^2) reference Ledoit-Wolf.
+    let t = returns.n_obs();
+    let n = returns.n_assets();
+    let mut means = vec![0.0; n];
+    for row in &returns.returns {
+        for i in 0..n {
+            means[i] += row[i] / (t as f64);
+        }
+    }
+    let centered: Vec<Vec<f64>> = returns
+        .returns
+        .iter()
+        .map(|r| (0..n).map(|i| r[i] - means[i]).collect())
+        .collect();
+    let mut s = vec![vec![0.0; n]; n];
+    for row in &centered {
+        for i in 0..n {
+            for j in 0..n {
+                s[i][j] += row[i] * row[j] / (t as f64);
+            }
+        }
+    }
+    let mu: f64 = (0..n).map(|i| s[i][i]).sum::<f64>() / (n as f64);
+    let mut d2 = 0.0;
+    for (i, row) in s.iter().enumerate() {
+        for (j, &v) in row.iter().enumerate() {
+            let tgt = if i == j { mu } else { 0.0 };
+            d2 += (v - tgt) * (v - tgt);
+        }
+    }
+    d2 /= n as f64;
+    let mut b2 = 0.0;
+    for row in &centered {
+        for i in 0..n {
+            for j in 0..n {
+                let diff = row[i] * row[j] - s[i][j];
+                b2 += diff * diff;
+            }
+        }
+    }
+    b2 = (b2 / ((t * t * n) as f64)).min(d2);
+    let delta = (b2 / d2).clamp(0.0, 1.0);
+
+    assert!((fast.shrinkage_intensity - delta).abs() < 1e-12);
+    for i in 0..n {
+        for j in 0..n {
+            let tgt = if i == j { mu } else { 0.0 };
+            let expected = (1.0 - delta) * s[i][j] + delta * tgt;
+            assert!((fast.matrix[i][j] - expected).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn parity_incremental_rolling_corr_and_hedge_scanner_exact() {
+    let (returns, _) = synthetic_market_returns(400);
+    // 1. Check rolling average correlation across 341 windows (crossing refresh interval 256).
+    let cfg = RollingCorrelationConfig {
+        baseline_window: 252,
+        short_window: 60,
+        top_n_drifts: 5,
+        downside_threshold: 0.0,
+    };
+    let rep = rolling_correlation_regime(&returns, None, &cfg).unwrap();
+    for check_idx in [0usize, 50, 255, 256, rep.rolling_avg_correlation.len() - 1] {
+        let win = &returns.returns[check_idx..(check_idx + 60)];
+        let sub = ReturnMatrix {
+            tickers: returns.tickers.clone(),
+            dates: returns.dates[check_idx..(check_idx + 60)].to_vec(),
+            returns: win.to_vec(),
+        };
+        let cov = keel::sample_covariance(&sub, 252.0).unwrap();
+        let corr = covariance_to_correlation(&cov.matrix).unwrap();
+        let mut sum = 0.0;
+        let mut cnt = 0;
+        for (i, row) in corr.iter().enumerate() {
+            for &v in row.iter().skip(i + 1) {
+                sum += v;
+                cnt += 1;
+            }
+        }
+        let naive_avg = sum / (cnt as f64);
+        assert!(
+            (rep.rolling_avg_correlation[check_idx].avg_correlation - naive_avg).abs() < 1e-11,
+            "mismatch at window {check_idx}"
+        );
+    }
+
+    // 2. Check marginal hedge scanner matches explicit (N+1) Ledoit-Wolf quadratic form.
+    let port = ReturnMatrix {
+        tickers: vec!["SPY".into(), "QQQ".into()],
+        dates: returns.dates.clone(),
+        returns: returns.returns.iter().map(|r| vec![r[0], r[1]]).collect(),
+    };
+    let cands = ReturnMatrix {
+        tickers: vec!["TLT".into()],
+        dates: returns.dates.clone(),
+        returns: returns.returns.iter().map(|r| vec![r[3]]).collect(),
+    };
+    let fast = marginal_hedge_scanner(&port, &[0.6, 0.4], &cands, 0.10, 0.04, 252.0).unwrap();
+
+    let combined = ReturnMatrix {
+        tickers: vec!["SPY".into(), "QQQ".into(), "TLT".into()],
+        dates: returns.dates.clone(),
+        returns: returns
+            .returns
+            .iter()
+            .map(|r| vec![r[0], r[1], r[3]])
+            .collect(),
+    };
+    let cov_aug = ledoit_wolf_covariance(&combined, 252.0).unwrap();
+    let w_aug = [0.54, 0.36, 0.10];
+    let rc_aug = risk_contribution(&cov_aug, &w_aug).unwrap();
+    assert!((fast[0].new_vol_annualized - rc_aug.portfolio_vol_annualized).abs() < 1e-12);
+}
+
+#[test]
+fn parity_incremental_rolling_ols_matches_qr() {
+    let (returns, _) = synthetic_market_returns(260);
+    let port_rets = static_portfolio_returns(&returns, &[0.5, 0.3, 0.1, 0.1]).unwrap();
+    let factors = ReturnMatrix {
+        tickers: vec!["SPY".into(), "TLT".into()],
+        dates: returns.dates.clone(),
+        returns: returns.returns.iter().map(|r| vec![r[0], r[3]]).collect(),
+    };
+
+    let rep = factor_exposure_regression(&port_rets, &factors, 60, 252.0).unwrap();
+    // Cross-check multiple windows (including across refresh boundary 128) against full-sample QR.
+    for idx in [0usize, 63, 127, 128, rep.rolling.len() - 1] {
+        let sub_factors = ReturnMatrix {
+            tickers: factors.tickers.clone(),
+            dates: factors.dates[idx..(idx + 60)].to_vec(),
+            returns: factors.returns[idx..(idx + 60)].to_vec(),
+        };
+        let qr_ref =
+            factor_exposure_regression(&port_rets[idx..(idx + 60)], &sub_factors, 0, 252.0)
+                .unwrap()
+                .full_sample;
+        let inc = &rep.rolling[idx];
+        assert!((inc.alpha_daily - qr_ref.alpha_daily).abs() < 1e-10);
+        for (a, b) in inc.betas.iter().zip(qr_ref.betas.iter()) {
+            assert!((a - b).abs() < 1e-10);
+        }
+        assert!((inc.r_squared - qr_ref.r_squared).abs() < 1e-10);
+        assert!(
+            (inc.idiosyncratic_vol_annualized - qr_ref.idiosyncratic_vol_annualized).abs() < 1e-9
+        );
+    }
+}
