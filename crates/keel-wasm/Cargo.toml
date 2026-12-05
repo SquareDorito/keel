@@ -1,0 +1,18 @@
+[package]
+name = "keel-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WebAssembly (wasm-bindgen) bindings for the keel portfolio risk & optimization engine"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+keel = { path = "../keel", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "0.2"
+serde-wasm-bindgen = "0.6"
+getrandom = { version = "0.2", features = ["js"] }

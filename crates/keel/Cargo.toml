@@ -1,0 +1,25 @@
+[package]
+name = "keel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "High-performance pure-Rust quantitative portfolio risk analytics and optimization engine"
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+
+[dependencies]
+clarabel = "0.11"
+faer = "0.20"
+petgraph = "0.6"
+rand = { version = "0.8", features = ["small_rng"] }
+rand_distr = "0.4"
+rayon = { version = "1.10", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }

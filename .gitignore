@@ -1,0 +1,7 @@
+/target
+/pkg
+**/*.rs.bk
+*.swp
+.DS_Store
+.env
+*.cache.json
